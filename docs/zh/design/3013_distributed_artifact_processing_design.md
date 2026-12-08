@@ -1,0 +1,705 @@
+# 系统设计：Artifact 后台处理的多节点消费
+
+| 项 | 内容 |
+| --- | --- |
+| 设计源 | [RFC 3013（中文）](../rfcs/3013-distributed-artifact-processing.md) |
+| 修订对象 | [RFC 1515：Artifact 后台处理调度](../rfcs/1515_artifact_processing_supervisor.md) |
+| 文档状态 | 设计提案，尚未实现 |
+| 日期 | 2026-12-08 |
+| Language | 中文（技术术语保留英文原文） |
+| 代码基线 | `master` 的 `c5c470716` |
+
+RFC 定义契约和取舍；本文说明现有实现是什么样、每一处要怎么改、依据的实测数据，以及实施和测试的安排。
+文中的代码位置都相对于 `src/powercontext/builtin/`。
+
+## 1. 目标与范围
+
+目标：
+
+1. 多个节点并发处理同一制品的不同 Scope。
+2. 只部署数据库即可使用，不强制引入中间件。
+3. 发现查询的成本与 Scope 总数无关。
+4. 单节点和多节点一套代码。
+
+不在范围内：
+
+- 部署级并发上限、登记续期。
+- 把 Topic Memory 迁移到 `ScopeInvocation`。
+- 改变任何处理器的业务流程、Source 消费或发布逻辑。
+
+## 2. 现有实现
+
+### 2.1 表
+
+**`pc_artifact_processing_intents`**（`persistence/tables.py`，仓储 `persistence/processing_intents.py`）
+
+每个制品处理器的每个 Scope 一行，完成后保留。
+
+| 列 | 含义 |
+|---|---|
+| `binding_name`, `scope_id` | 主键 |
+| `pending_sequence` | 全局递增序号，唯一。行创建时从 `pc_artifact_processing_sequences` 分配 |
+| `dirty_generation`, `clean_generation` | 领域输入计数。约束 `clean <= dirty` |
+| `requested_generation`, `handled_generation` | 调用请求计数。约束 `handled <= requested` |
+| `last_auto_scan_generation` | 该行最近一次被哪一轮自动扫描准入 |
+| `consecutive_dream_attempts` | Dream 连续尝试次数，上限 4 |
+
+唯一的二级索引是 `(binding_name, pending_sequence)`。
+
+修改这些计数器的仓储方法：
+
+| 方法 | 调用方 | 改动 |
+|---|---|---|
+| `ensure` | 首次登记 Scope | 插入一行，计数器全为 0 |
+| `mark_dirty_many` | 领域写入路径，与业务写入同一事务 | `dirty_generation` 加 n；行不存在时先插入 |
+| `request` | 显式请求（插件采集、Topic Memory 立即刷新等） | `requested_generation` 加 1 |
+| `admit` | master 的自动扫描 | dirty 大于 clean 且 requested 等于 handled 时，`requested_generation` 加 1 |
+| `acknowledge` | 处理器完成时 | `handled_generation` 追平；可选地推进 `clean_generation` |
+| `scan` | master 的两种扫描 | 只读。按 `pending_sequence` 分页，可加 `requested_only` 或 `dirty_only` 过滤 |
+| `pending_observation` | master 每 30 秒一次 | 只读。统计 requested 大于 handled 的行数 |
+
+**`pc_artifact_processing_leases`**（仓储 `persistence/supervision.py`）
+
+每个逻辑 Supervisor 一行：`supervisor_group`、`holder_id`、`supervisor_generation`、`lease_expires_at`。
+`require_fence` 在调用方事务中以 `FOR UPDATE` 锁定该行，并校验持有者、代次和未过期。时间取 `database_utc_now`。
+
+**`pc_artifact_processing_binding_states`**
+
+每个制品一行，保存自动扫描的进度：是否在进行、扫描代次、冻结的序号上界、上次调度检查点。本文不改动。
+
+**`pc_topic_memory_work_budgets`**（仓储 `persistence/topic_memory_budget.py`）
+
+Topic Memory 独有。按 Source 区间记录一次处理窗口的尝试次数、请求数和 token 数。其中 `supervisor_group`、
+`supervisor_generation`、`holder_id` 三列保存开始这次尝试的 Supervisor 任期，`processing_status.py` 和
+`persistence/topic_memory_recovery.py` 用它们与 Lease 行比较，判断"这次尝试是否仍在进行"。
+
+### 2.2 Supervisor 循环
+
+`runtime/artifact_processing.py` 的 `ArtifactProcessingSupervisor`。只有持有 Lease 的实例执行 `_cycle`，
+对每个制品依次：
+
+| 步骤 | 方法 | 行为 |
+|---|---|---|
+| 回收 | `_reap` | 处理已退出的 Worker 进程：核对完成确认、分类失败、写入内存退避 |
+| 发现 | `_discover_requested` | 事务中校验任期，`scan(requested_only=True)` 读一页，放入内存就绪队列 |
+| | `_discover_automatic` | 到调度间隔时开始一轮自动扫描，`scan(dirty_only=True)` 分页并 `admit` |
+| 积压观测 | `_observe_pending_requests` | 每 30 秒调用 `pending_observation` |
+| 激活重试 | `_activate_retries` | 把到期的退避项放回就绪队列 |
+| 派发 | `_dispatch` | 从就绪队列取出，做调用准入过滤和领域阻塞检查，启动 Worker 进程 |
+
+相关常量：
+
+| 常量 | 值 | 含义 |
+|---|---|---|
+| `_OCEANBASE_TICK_SECONDS` | 1.0 | 轮询间隔，不可配置 |
+| `_OCEANBASE_LEASE_SECONDS` | 15.0 | Lease 时长 |
+| `_DISCOVERY_PAGE_SIZE` | 100 | 扫描页大小，也是就绪队列上限 |
+| `_DISCOVERY_TIMEOUT_SECONDS` | 2.0 | 一次发现的超时；连续 3 次失败后该制品标记为降级 |
+| `_RETRY_BASE_SECONDS` / `_RETRY_CAP_SECONDS` | 30 / 1800 | 退避起点和封顶 |
+| `_RETRY_STATE_LIMIT` | 1000 | 内存退避记录的上限 |
+| `_BLOCKED_CHECK_SECONDS` | 300 | 领域阻塞的重查间隔 |
+| `_CONTROL_CONFLICT_RETRY_SECONDS` | 0.1 | 进度冲突后的重试延迟 |
+
+单进程后端不做空闲轮询，由显式请求通知、自动扫描到期和 Worker 结束唤醒。
+
+内存状态 `_FamilyState` 保存：就绪队列（`ready`、`queued`）、运行中的 Worker（`running`）、退避与阻塞
+（`retries`）、扫描游标、以及各项计数。失去任期时 `_lose_leadership` 取消全部 Worker 并清空这些状态。
+
+### 2.3 执行权校验
+
+Worker 进程收到 `ArtifactProcessingWorkAssignment`（`runtime/processing_contracts.py`）：`binding_name`、
+`scope_id`、`artifact_family`、`claimed_request_generation`、`fence`、`worker_id`。`worker_id` 是每次调用新生成
+的 UUID。
+
+- 大多数处理器通过 `ScopeInvocation`（`runtime/processing_execution.py`）。它的 `guard` 在每个业务事务中先
+  `require_fence`，再以 `FOR UPDATE` 读取 intent 行；`complete` 调用 `acknowledge` 后再次 `require_fence`。
+- Topic Memory 不使用 `ScopeInvocation`，在 7 处直接调用 `require_fence`：`runtime/topic_memory_scope.py`
+  4 处、`runtime/topic_memory_processing.py` 2 处、`persistence/topic_memory_budget.py` 1 处。
+
+`global` 模式下所有制品的所有 Worker 进程的业务事务都锁定同一个 Lease 行。
+
+### 2.4 制品注册的回调
+
+`ArtifactProcessingBinding` 上与本文相关的可选回调：
+
+| 回调 | 注册者 | 用途 |
+|---|---|---|
+| `automatic_scope_filter` | Profile | 自动扫描准入时过滤 Scope |
+| `invocation_scope_filter` | 部分制品 | 派发前确认 Scope 仍允许调用 |
+| `work_block` | 仅 Topic Memory | 派发前的领域阻塞检查，读 metadata，不调用模型 |
+| `work_failure` | 仅 Topic Memory | 失败后保存领域诊断 |
+| `pending_provider` | 部分制品 | 任期开始时对账，补登记遗漏的 intent |
+
+### 2.5 状态与指标
+
+- `family_status`：Supervisor 的只读属性，每个制品一组数字，来自 `_FamilyState`。`server/metrics.py` 定期把它
+  复制为指标快照，`/metrics` 被抓取时只读快照，不访问数据库。
+- `observe_scope(scope_id)`：返回单个 Scope 的调度观察（运行中、排队、退避、阻塞等），数据来自内存。只有
+  本进程是 Leader 时才有结果。`GET /v1/scopes/{scope_id}/processing-status` 和 Dashboard 的处理状态页通过
+  `processing_status.py` 调用它；请求落在非 Leader 节点时这部分为空。
+
+## 3. 总体结构
+
+```mermaid
+flowchart LR
+    subgraph DB[数据库]
+        I[(intents)]
+        L[(leases)]
+        QT[(队列表<br/>仅 database 队列)]
+    end
+    subgraph N1[节点 A：master 节点 + worker 节点]
+        M[生产循环]
+        W1[消费循环]
+        P1[Worker 进程]
+    end
+    subgraph N2[节点 B：worker 节点]
+        W2[消费循环]
+        P2[Worker 进程]
+    end
+    Q{{队列实现类}}
+    M -- 扫描 --> I
+    M -- 续租 --> L
+    M -- put --> Q
+    W1 -- pop --> Q
+    W2 -- pop --> Q
+    W1 -- 登记 / 失败报告 --> I
+    W2 -- 登记 / 失败报告 --> I
+    P1 -- 业务提交 + 登记校验 --> I
+    P2 -- 业务提交 + 登记校验 --> I
+```
+
+现有 Supervisor 的职责按下表拆分：
+
+| 现有职责 | 归属 | 变化 |
+|---|---|---|
+| 竞选、续租 | 生产循环 | 不变 |
+| 请求扫描、自动扫描 | 生产循环 | 查询改用标记列；结果 `put` 到队列，不再进内存就绪队列 |
+| 退避判断 | 生产循环 | 由读取行上的 `last_report` 计算，不再保存在内存 |
+| 领域阻塞检查 | 生产循环 | 从派发前移到放入前，重查时间仍在内存 |
+| 调用准入过滤 | 消费循环 | 在登记事务中执行 |
+| 启动、超时、终止、回收 Worker 进程 | 消费循环 | 每个 worker 节点各自进行 |
+| 失败记录 | 消费循环 | 写入行上的 `last_report` |
+| 积压观测 | 生产循环 | 查询改用标记列 |
+
+每个 `all` 和 `background` 节点都运行消费循环。持有 Lease 的节点额外运行生产循环。失去任期只停止生产循环。
+
+## 4. 数据模型变更
+
+### 4.1 intents 表
+
+```sql
+ALTER TABLE pc_artifact_processing_intents
+  ADD COLUMN is_requested     BOOLEAN NOT NULL DEFAULT 0,
+  ADD COLUMN is_dirty         BOOLEAN NOT NULL DEFAULT 0,
+  ADD COLUMN claim_token      VARCHAR(36) NULL,
+  ADD COLUMN claim_expires_at DATETIME(6) NULL,
+  ADD COLUMN last_report      MEDIUMBLOB NULL;
+
+CREATE INDEX ix_pc_processing_intent_requested
+  ON pc_artifact_processing_intents (binding_name, is_requested, pending_sequence);
+CREATE INDEX ix_pc_processing_intent_dirty
+  ON pc_artifact_processing_intents (binding_name, is_dirty, pending_sequence);
+
+UPDATE pc_artifact_processing_intents SET is_requested = 1
+ WHERE requested_generation > handled_generation;
+UPDATE pc_artifact_processing_intents SET is_dirty = 1
+ WHERE dirty_generation > clean_generation;
+```
+
+- `last_report` 使用表定义中现有的规范载荷类型 `_canonical_payload_type()`，内容是规范 JSON。
+- 现有索引 `(binding_name, pending_sequence)` 保留，`max_sequence` 和不带过滤的 `scan` 仍使用它。
+- 回填是一次全表更新，随迁移执行。大表上应分批提交。
+
+### 4.2 标记列的维护
+
+标记列在修改计数器的同一条 `UPDATE` 中写入：
+
+| 方法 | `is_requested` | `is_dirty` |
+|---|---|---|
+| `ensure`（插入） | 0 | 0 |
+| `mark_dirty_many` | 不写 | 置 1 |
+| `request` | 置 1 | 不写 |
+| `admit` | requested 被加 1 时置 1 | 不写 |
+| `acknowledge` | 按更新后的 `requested > handled` 写入 | 按更新后的 `dirty > clean` 写入 |
+
+`acknowledge` 已经在行锁下读到了全部四个计数器，可以直接算出两个标记的新值。
+
+把标记置为它已有的值不会改变索引：OceanBase 只在索引列的值变化时才为旧索引行写删除标记
+（`ObLSTabletService::process_old_row`）。因此连续写入只在第一次把 `is_dirty` 从 0 变 1 时产生索引变更。
+
+一致性保护：实现时评估能否增加检查约束
+`is_requested = (requested_generation > handled_generation)` 和对应的 `is_dirty` 约束，使标记列无法与计数器
+不一致。这需要在三个后端上验证表达式支持后决定。
+
+### 4.3 扫描查询
+
+请求扫描：
+
+```sql
+SELECT ... FROM pc_artifact_processing_intents
+ WHERE binding_name = :binding AND is_requested = 1 AND pending_sequence > :after
+ ORDER BY pending_sequence LIMIT :n
+```
+
+自动扫描：
+
+```sql
+SELECT ... FROM pc_artifact_processing_intents
+ WHERE binding_name = :binding AND is_dirty = 1
+   AND pending_sequence > :after AND pending_sequence <= :upper
+ ORDER BY pending_sequence LIMIT :n
+```
+
+积压计数（每 30 秒，两个标记各一次）：
+
+```sql
+SELECT COUNT(*) FROM (
+  SELECT 1 FROM pc_artifact_processing_intents
+   WHERE binding_name = :binding AND is_requested = 1 LIMIT 100001
+) AS bounded
+```
+
+计数达到上限时指标输出上限值，并置一个"已截断"标志。
+
+`scan` 返回的模型增加 `claim_token`、`claim_expires_at` 和 `last_report`，供生产循环判断。
+
+### 4.4 队列表
+
+```sql
+CREATE TABLE pc_artifact_processing_queue (
+  binding_name VARCHAR(...) NOT NULL,
+  scope_id     VARCHAR(...) NOT NULL,
+  put_at       DATETIME(6)  NOT NULL,
+  PRIMARY KEY (binding_name, scope_id),
+  KEY ix_pc_processing_queue_put (binding_name, put_at)
+) TABLE_MODE = 'EXTREME';
+```
+
+- 迁移总是创建这张表，不论配置选择哪种队列，使所有部署的结构一致。
+- `TABLE_MODE` 是 OceanBase 的表属性，取值 `NORMAL`（默认）、`QUEUING`、`MODERATE`、`SUPER`、`EXTREME`。它只
+  控制一件事：表上累计多少更新和删除后触发自动合并。档位越高触发越早。
+- 数据库拒绝这个属性时，迁移退回不带该属性的建表语句。该属性只影响快慢。
+
+`TABLE_MODE = 'EXTREME'` 的实际执行结果：
+
+| 引擎 | 建表 | 建表后修改 | `SHOW CREATE TABLE` 显示 |
+|---|---|---|---|
+| OceanBase CE 4.3.5.6 | 接受 | 接受 | 是 |
+| OceanBase CE 4.4.2.1 | 接受 | 接受 | 是 |
+| seekdb 服务端 1.4.0 | 接受 | 接受 | 是 |
+| seekdb 嵌入式（`pylibseekdb==1.4.0.post2`） | 接受 | 接受 | 是 |
+
+不存在的档位会被拒绝（错误 1235），说明该属性被校验而不是被忽略。seekdb 上只验证了属性被接受和记录，
+没有验证它是否改变合并节奏；合并效果只在 OceanBase 4.3.5.6 上测量过。OceanBase 源码中这些档位要求的
+最低数据版本是 4.2.1.5、4.2.3 或 4.3.2（按分支）。
+
+### 4.5 Topic Memory 工作额度表
+
+`pc_topic_memory_work_budgets` 增加可空列 `claim_token`。开始一次尝试时写入本次调用的登记标识，不再写入
+`supervisor_group`、`supervisor_generation`、`holder_id`。三个旧列保留，供迁移前的行读取。
+
+"尝试是否仍在进行"的判断改为：额度行的 `claim_token` 等于 intent 行的 `claim_token`，且登记未到期。
+
+## 5. 队列
+
+### 5.1 抽象类
+
+新模块 `runtime/processing_queue.py`：
+
+```python
+@dataclass(frozen=True, slots=True)
+class QueuedScope:
+    scope_id: str
+    put_at: datetime          # 数据库时间，由 master 节点在扫描事务中读取
+
+
+class ArtifactProcessingQueue(ABC):
+    shared: ClassVar[bool]    # 是否能被其他进程取到
+
+    @abstractmethod
+    async def put(self, binding_name: str, scope_ids: Sequence[str], put_at: datetime) -> None: ...
+
+    @abstractmethod
+    async def pop(self, binding_name: str, limit: int) -> tuple[QueuedScope, ...]: ...
+
+    @abstractmethod
+    async def size(self, binding_name: str) -> int: ...
+
+    async def close(self) -> None: ...
+```
+
+契约：
+
+- `put` 不重复放入已在队列中的 Scope，尽力而为。
+- `pop` 取出即移除，返回最早放入的若干个；队列为空时返回空，不阻塞。
+- 三个方法都可以失败。调用方记录失败并在下一次轮询重试，不做其他补偿。
+- 实现类不得在消息中携带 `scope_id` 和放入时间以外的内容。
+
+### 5.2 三个实现类
+
+| | 内存 | 数据库表 | Redis |
+|---|---|---|---|
+| `shared` | 否 | 是 | 是 |
+| 存储 | 每个制品一个有序字典 | `pc_artifact_processing_queue` | 每个制品一个有序集合 |
+| `put` | 键不存在时追加 | `INSERT IGNORE` | `ZADD NX`，分值为放入时间 |
+| `pop` | 从头部弹出 | 见下 | `ZPOPMIN` |
+| `size` | 长度 | `COUNT(*)` | `ZCARD` |
+| 依赖 | 无 | 无 | 可选依赖，选择该队列时才导入 |
+
+数据库表的 `pop`：
+
+```sql
+SELECT scope_id, put_at FROM pc_artifact_processing_queue
+ WHERE binding_name = :binding ORDER BY put_at LIMIT :over;
+
+-- 对读到的每一行，直到取够 limit：
+DELETE FROM pc_artifact_processing_queue
+ WHERE binding_name = :binding AND scope_id = :scope;   -- 影响 1 行的一方取得该消息
+```
+
+多个节点会读到同一批队首行，删除成功的一方取得消息。为减少落空，读取数量取 `limit` 的 2 倍。每条语句独立
+提交，不持有跨行的锁。
+
+内存队列的 `put` 之后直接唤醒本进程的消费循环，单进程部署不增加等待。
+
+### 5.3 队列长度上限
+
+每个制品 100，沿用现有就绪队列的上限。生产循环每次轮询最多放入 `100 - size` 个。处理一个 Scope 通常要
+数秒到数分钟，这个上限不构成吞吐瓶颈；取值在多节点负载测量后确认。
+
+## 6. 生产循环
+
+对每个制品，每个轮询间隔：
+
+```text
+capacity = 100 - queue.size(binding)
+if capacity <= 0: return
+
+事务（校验任期）:
+    now  = 数据库时间
+    rows = 请求扫描(after = 游标, limit = capacity)
+
+for row in rows:
+    游标 = row.pending_sequence
+    if row.claim_token 且 row.claim_expires_at > now:      计入"处理中"; continue
+    if 退避未到期(row.last_report, now):                    计入"退避中"; continue
+    if 内存记录该 Scope 被阻塞 且 未到重查时间 且 没有更新的请求:
+                                                           计入"被阻塞"; continue
+    if 制品注册了 work_block:
+        block = work_block(scope)                          # 独立事务，2 秒超时
+        if block: 记录阻塞与重查时间; continue
+    to_put.append(row.scope_id)
+
+queue.put(binding, to_put, now)
+if len(rows) < capacity: 游标 = 0                          # 一轮扫完，从头开始
+```
+
+- 游标绕回后，仍处于待处理且未登记的 Scope 会再次被 `put`。已在队列中的由 `put` 去重，丢失的由此补回。
+- 自动扫描的流程不变，只是 `admit` 之后不再直接入队：`admit` 使 `is_requested` 变为 1，由请求扫描发现。
+- `work_block` 的调用次数由队列剩余容量限定，每次轮询最多 100 次，且只有 Topic Memory 注册了它。
+- 内存中只保留阻塞记录（Scope、阻塞内容、重查时间、当时的请求代次），上限沿用 1000。超出时按现有逻辑安排
+  整体重扫。
+
+### 6.1 退避计算
+
+```text
+category = failure:
+    delay = min(1800, 30 * 2 ** min(failures - 1, 20)) * jitter(scope_id, failures)
+    到期时间 = failed_at + delay
+category = conflict:
+    到期时间 = failed_at + 0.1 秒
+category = blocked:
+    视为被阻塞，重查时间 = failed_at + 300 秒
+```
+
+`jitter` 是 0.8 到 1.2 之间的值，由 `scope_id` 和 `failures` 的哈希确定性导出。同一次失败在每次扫描、每个
+节点上算出相同的到期时间，状态接口可以用同一函数给出"下次检查时间"。
+
+## 7. 消费循环
+
+每个 worker 节点，对每个制品，在轮询间隔到期、本地 Worker 进程退出或内存队列被放入时：
+
+```text
+free = max_workers - 本地运行数
+if free <= 0: return
+for item in queue.pop(binding, free):
+    登记(item)  →  成功则启动 Worker 进程
+```
+
+### 7.1 登记事务
+
+```text
+BEGIN
+  row = SELECT ... FROM intents WHERE (binding, scope) FOR UPDATE
+  now = 数据库时间
+  if row 不存在 或 row.requested_generation <= row.handled_generation:   丢弃
+  if row.claim_token 且 row.claim_expires_at > now:                      丢弃
+  if invocation_scope_filter 拒绝该 Scope:                               丢弃
+  worker_id = 新 UUID
+  UPDATE intents SET claim_token = worker_id,
+                     claim_expires_at = now + worker_timeout + 60 秒
+COMMIT
+```
+
+`last_report` 在登记时保留，使失败次数跨尝试累计。排队等待时间为 `now - item.put_at`。
+
+`ArtifactProcessingWorkAssignment` 去掉 `fence` 字段。`worker_id` 同时是登记标识。
+
+### 7.2 Worker 进程退出后的处理
+
+对应现有 `_reap` 的各个分支：
+
+| 退出结果 | worker 节点的处理 | 写入 `last_report` |
+|---|---|---|
+| 成功，且 `handled_generation` 已达到本次代次 | 无需写入，登记已由处理器清空 | 否 |
+| 成功，但缺少完成确认 | 按失败处理 | `failure`，`missing_durable_acknowledgement` |
+| `CURSOR_CONFLICT` / `HEAD_CONFLICT` | 清空登记 | `conflict` |
+| 处理器抛出领域阻塞 | 清空登记 | `blocked`，带阻塞的 `error_code` 和 `stage` |
+| 异常或超时 | 调用 `work_failure`（如已注册），清空登记 | `failure`，`failures` 加一 |
+| 登记已不属于自己 | 不写入 | 否 |
+| 无法确认进程退出 | 保留登记和本地额度，继续尝试终止 | 否 |
+
+写入事务：
+
+```text
+BEGIN
+  row = SELECT ... FOR UPDATE
+  if row.claim_token != worker_id: ROLLBACK        # 已被接手
+  UPDATE intents SET claim_token = NULL, claim_expires_at = NULL, last_report = :report
+COMMIT
+```
+
+现有的 `LEADERSHIP_LOST` 结果改为表示"登记已丢失"，worker 节点只释放本地额度。
+
+作为兜底，Worker 进程以任何方式退出后，worker 节点都执行一次"登记仍属于自己则清空"。
+
+## 8. 提交校验的改动
+
+### 8.1 `ScopeInvocation`
+
+| 位置 | 现有 | 改为 |
+|---|---|---|
+| `__init__` | 校验 `fence.supervisor_group` 属于本制品 | 删除 |
+| `guard` | `require_fence`，然后 `FOR UPDATE` 读 intent 行 | `FOR UPDATE` 读 intent 行，校验 `claim_token == worker_id` |
+| `complete` | `acknowledge` 后再次 `require_fence` | `acknowledge` 在同一条 `UPDATE` 中清空登记和 `last_report`、更新标记列 |
+
+`guard` 原本就锁定 intent 行，校验不增加锁，并少锁一个 Lease 行。
+
+`acknowledge` 增加 `claim_token` 参数：传入时校验并清空登记。
+
+### 8.2 Topic Memory
+
+7 处 `require_fence` 逐一替换为登记校验，位置不变。其中有的事务先锁定 Source head 再锁定 intent 行，校验必须
+留在原位置，提前会颠倒加锁顺序。
+
+`TopicMemoryWorkBudget` 的构造参数从 `fence` 改为登记标识，写入见 4.5。`processing_status.py` 的
+`_topic_block` 和 `topic_memory_recovery.py` 中与 Lease 行比较的逻辑改为与 intent 行的登记比较。
+
+### 8.3 仍然校验任期的地方
+
+生产循环的控制写入：请求扫描事务、自动扫描的开始和结束、`admit`、`pending_provider.reconcile`。
+
+## 9. 内存队列
+
+`shared` 为否时：
+
+- 生产循环在任期开始时，对它负责的每个制品执行
+  `UPDATE intents SET claim_token = NULL, claim_expires_at = NULL WHERE binding_name = :binding AND is_requested = 1 AND claim_token IS NOT NULL`。
+  登记只存在于 `is_requested = 1` 的行上（登记要求有未完成的请求，完成时在同一事务清空），因此这条语句
+  使用标记列索引，成本只与待处理数量有关。
+- 节点失去任期时取消本地全部 Worker 进程，与今天一致。它们的登记已被新任期清空，继续运行只会浪费。
+
+`shared` 为是时不执行这两项：其他节点上的调用不受换主影响。
+
+## 10. 状态接口与指标
+
+### 10.1 单个 Scope 的状态
+
+`observe_scope` 改为读取 intent 行，任何节点都能回答：
+
+| 行的状态 | 返回 |
+|---|---|
+| 登记未到期 | `running`，`worker_id` 为 `claim_token` |
+| 无登记，`last_report.category = failure` 且未到期 | `retry_wait`，带失败次数、错误码、下次检查时间 |
+| 无登记，`last_report.category = blocked` | `blocked`，带阻塞码 |
+| `is_requested = 1`，其他 | `queued`，原因 `waiting_dispatch` |
+| `is_requested = 0` | `idle` |
+
+- 原因 `waiting_capacity` 不再输出：没有哪个节点知道全部节点的额度。
+- `pending_since`（首次观察到待处理的时间）仍是 master 节点内存中的观察，其他节点返回空。
+- `running_seconds` 只有执行该调用的节点知道，其他节点返回空。
+
+### 10.2 `family_status` 的键
+
+| 现有键 | 之后的来源 | 输出节点 |
+|---|---|---|
+| `unacknowledged_requests` | `is_requested` 索引上的计数，30 秒一次 | master 节点 |
+| `ready` | `queue.size` | master 节点 |
+| `retry_wait`, `blocked`, `blocked_wait` | 最近一轮扫描的观察值 | master 节点 |
+| `used_workers`, `available_workers`, `max_workers` | 本节点 | 每个 worker 节点 |
+| `completed`, `failed`, `timeouts` | 本节点累计 | 每个 worker 节点 |
+| `oldest_observed_pending_*` | 内存中的首次观察时间 | master 节点 |
+
+新增：`dirty_scopes`（`is_dirty` 索引上的计数）、`claimed_observed`（扫描中看到的未到期登记数）、
+`pending_count_truncated`。
+
+"观察值"指生产循环在最近一轮扫描中读到的行里统计出的数量。队列已满而没有扫描时，它不更新；待处理数量
+超过一轮扫描读到的范围时，它小于真实值。
+
+## 11. 配置
+
+| 配置 | 默认 | 校验 |
+|---|---|---|
+| `runtime.artifact_processing_queue` | `memory` | 只允许一个宿主进程的后端只接受 `memory` |
+| `runtime.artifact_processing_queue_redis_url` | 无 | `redis` 时必填；按现有凭证约定处理，不进入日志 |
+| `runtime.artifact_processing_poll_interval_seconds` | `1` | 大于 0 |
+
+`<制品>_max_workers` 和 `<制品>_worker_timeout_seconds` 名称不变，含义按 RFC 第 4 节变为节点本地。
+
+## 12. 实测报告
+
+### 12.1 环境
+
+- 单节点 OceanBase CE 4.3.5.6 容器，8 核，租户内存 12.6G。
+- 表结构按 intents 建立，加上标记列和索引。共 1100 万行，被测处理器 1000 万行。
+- 单个客户端，同机连接，无其他并发负载。
+- 每组数字基本只运行一轮。
+
+### 12.2 现有查询与标记列索引（1000 万行）
+
+| 场景 | 现有查询 | 标记列索引 |
+|---|---|---|
+| 没有待处理的 | 25 秒（刚导入数据时 54 秒） | 0.3 毫秒 |
+| 100 个待处理 | 27 秒 | 0.8 毫秒 |
+| 1 万个待处理，取前 100 | 0.27 秒 | 0.8 毫秒 |
+| 统计待处理数量（1 万个时） | 6.4 秒 | 3 毫秒 |
+
+现有查询在 100 万行时 4.2 秒，300 万行时 18 秒（刚导入数据时测得）。强制走主表扫描为 7.1 秒。优化器不加
+提示即选择标记列索引。
+
+### 12.3 完成后留下的旧索引记录
+
+Scope 完成时 `is_requested` 由 1 变 0，索引中旧的 `(binding, 1, seq)` 记录被打上删除标记，直到数据库合并才
+真正清除。扫描 `is_requested = 1` 时要跳过这些记录。下面两组数据量的都是"没有待处理 Scope 时扫描一次"的
+耗时。
+
+集中完成（每秒约 1 万次，数据库来不及合并）：
+
+| 累计完成 | 扫描耗时 |
+|---|---|
+| 5 万 | 25 毫秒 |
+| 10 万 | 51 毫秒 |
+| 20 万 | 107 毫秒 |
+| 40 万 | 213 毫秒 |
+| 80 万 | 580 毫秒 |
+| 120 万 | 884 毫秒 |
+
+每 1000 次完成约增加 0.5 到 0.7 毫秒。停止写入后，240 秒内由 890 毫秒降到 118 毫秒。
+
+稳定速率（每秒 300 次完成，12 分钟），耗时呈锯齿形：
+
+| 表的 `TABLE_MODE` | 峰值 | 合并后 | 两次合并之间的完成数 |
+|---|---|---|---|
+| `NORMAL` | 约 230 毫秒 | 约 18 毫秒 | 约 15 万 |
+| `EXTREME` | 约 55 毫秒 | 约 8 毫秒 | 约 6 万 |
+
+这与 OceanBase 源码中的自适应合并阈值一致（`NORMAL` 为 25 万行更新加删除，`EXTREME` 为其一半）。`EXTREME`
+下 1000 万行的主表在 12 分钟内也多合并了 2 次，其 IO 代价未测量。
+
+达不到自适应合并阈值的部署由每日合并清理。这一点是按数据库机制推断的，没有实测。
+
+### 12.4 数据库表队列
+
+每轮放入 100 条、取出 100 条：
+
+| 场景 | 取出耗时 |
+|---|---|
+| 每秒 100 条，累计 0.9 万条 | 2.5 毫秒 |
+| 每秒 100 条，累计 7.2 万条 | 18 毫秒 |
+| 集中压测，累计 30 万条 | 70 毫秒 |
+| 集中压测，累计 50 万条 | 200 毫秒 |
+
+放入 100 条约 6.5 毫秒。每秒 100 条时 `NORMAL` 与 `EXTREME` 没有差别，12 分钟内未到合并阈值。集中压测时
+`EXTREME` 在 45 万条后回落到 54 毫秒，`NORMAL` 与 `QUEUING` 继续上升。
+
+### 12.5 未测量
+
+- 真实业务负载并发时的表现。
+- 多节点。
+- 额外合并的 IO 代价。
+- 维护标记列和登记列对写入路径的开销。
+- seekdb 上 `TABLE_MODE` 对合并节奏的实际影响。
+
+## 13. 调优指导
+
+以下内容在实现时写入运维文档。
+
+| 现象 | 调整 |
+|---|---|
+| 发现耗时在两次合并之间持续上升，峰值接近发现超时 | 把 intents 表改为更积极的合并档位：`ALTER TABLE pc_artifact_processing_intents SET TABLE_MODE = 'EXTREME'`。代价是主表更频繁地合并 |
+| 数据库上 master 节点的查询占用明显 | 增大 `artifact_processing_poll_interval_seconds`。每个繁忙制品在默认设置下平均每次扫描约 0.1 秒 |
+| 新任务开始得慢 | 减小轮询间隔。任务从被接受到开始执行最多经过约两个轮询间隔 |
+| 模型服务被限流 | 按 worker 节点数下调 `<制品>_max_workers` |
+| 节点崩溃后任务很久才被接手 | 下调该制品的 `worker_timeout_seconds`。接手等待约为超时加 60 秒 |
+
+需要观察的指标：发现耗时、`unacknowledged_requests`、队列长度、各节点的 `used_workers`、排队等待时间。
+
+## 14. 代码改动清单
+
+| 文件 | 改动 |
+|---|---|
+| `persistence/tables.py` | intents 新列和索引；队列表；额度表新列 |
+| `persistence/migrations/` | 新迁移：加列、建索引、回填、建队列表（带退回） |
+| `persistence/processing_intents.py` | 标记列维护；`scan` 改查询并返回新列；`pending_observation` 改查询；新增登记、释放、写报告、清空登记的方法；`acknowledge` 清空登记 |
+| `runtime/processing_queue.py`（新） | 抽象类和内存实现 |
+| `persistence/processing_queue.py`（新） | 数据库表实现 |
+| `runtime/processing_queue_redis.py`（新） | Redis 实现，可选依赖 |
+| `runtime/artifact_processing.py` | 拆分生产循环与消费循环；删除内存就绪队列和退避时间；`family_status` 和 `observe_scope` 改来源 |
+| `runtime/processing_contracts.py` | `ArtifactProcessingWorkAssignment` 去掉 `fence` |
+| `runtime/processing_execution.py` | `ScopeInvocation` 改为登记校验 |
+| `runtime/topic_memory_scope.py`、`runtime/topic_memory_processing.py`、`persistence/topic_memory_budget.py` | 7 处校验替换；额度行写登记标识 |
+| `processing_status.py`、`persistence/topic_memory_recovery.py` | 尝试存活判断改为比较登记 |
+| `runtime/config.py`、`runtime/composition.py` | 新配置；按配置构造队列；每个后台节点启动消费循环 |
+| `server/operational_metrics.py` | 新增和调整的指标 |
+| 两种语言的配置、可观测性、部署文档 | 新配置、指标含义、调优指导、`max_workers` 含义变化 |
+
+HTTP 契约：处理状态响应的字段不变，`waiting_capacity` 不再出现。是否需要修改 `openapi/powercontext.yaml`
+的枚举说明在实现时确认。
+
+## 15. 测试
+
+| 类别 | 内容 |
+|---|---|
+| 队列契约 | 同一组测试运行于三个实现类：`put` 去重、`pop` 移除且按放入顺序、`size`、空队列、并发 `pop` 不重复交付 |
+| 标记列 | 每个仓储方法之后，标记列与计数器一致；迁移回填正确 |
+| 登记 | 两个消费者同时登记同一 Scope 只有一个成功；到期后可被覆盖；未到期不可覆盖 |
+| 提交校验 | 登记被覆盖后，旧 Worker 的每一种业务事务都失败，进度、发布和确认均未改变 |
+| 退避 | 失败报告在重启和换主后仍然生效；冲突不增加失败次数；确定性抖动在不同节点一致 |
+| 丢失与重复 | 清空队列、重复放入、取出后丢弃，已接受的工作最终完成且只完成一次 |
+| 多节点 | 两个真实进程在同一数据库上并发处理不同 Scope；终止其中一个后另一个在登记到期后接手 |
+| 兼容 | 不配置队列时不导入 Redis 依赖；现有 Supervisor 行为测试在内存队列下通过 |
+| 负载 | 一个和多个 worker 节点下的吞吐、工作分布、排队等待、数据库开销和标记列写入开销 |
+
+真实多节点和真实数据库的结果与进程内替身的结果分别报告。
+
+## 16. 实施顺序
+
+每一步都可以单独合并，前一步不依赖后一步：
+
+1. **标记列和索引。** 加列、回填、改两个扫描查询和积压计数。不改变任何行为，单独解决规模问题。
+2. **登记与失败报告。** 加三列；`ScopeInvocation` 和 Topic Memory 改为登记校验；退避改为读行上的报告。
+   此时仍是进程内派发，只有 master 节点执行。
+3. **队列抽象与内存实现。** 拆分生产循环和消费循环，用内存队列连接。行为与第 2 步相同。
+4. **数据库表队列。** 加表和实现类，开放配置。多节点执行从这一步开始可用。
+5. **状态接口和指标。** 改为读行；新增指标；文档。
+6. **Redis 队列。**
+
+## 17. 风险与待确认
+
+| 项 | 说明 |
+|---|---|
+| 写入路径开销 | 每次计数器翻转多一次索引维护，每次调用多一次登记写入。未测量，第 1、2 步各自需要给出数据 |
+| 崩溃后的接手等待 | 使用共享队列时最长约为 Worker 超时加 60 秒。续期可以缩短，留作后续 |
+| 退避中的提前重试 | 重复消息可能让退避中的 Scope 被提前登记一次。影响限于一次额外尝试 |
+| 检查约束 | 标记列与计数器的一致性约束需要在三个后端上验证 |
+| 数据库表 `pop` 的竞争 | 多个节点读到同一批队首行。节点很多时落空比例上升，需要在多节点负载中观察 |
