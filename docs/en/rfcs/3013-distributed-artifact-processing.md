@@ -456,11 +456,31 @@ happens where it does today. Changes relative to RFC 1515:
 - On multi-process backends, a master node that lost its term notices after at most one renewal period; today it
   notices after at most one scan interval (Section 3).
 
-With the memory queue, the master node clears all claims of the artifact types it is responsible for when its term
-starts. Any claim that still exists at that point belongs to a Worker process of the previous term. Clearing makes
-their later commits fail and lets interrupted invocations recover immediately. The effect is the same as today's
-invalidation of the old term on a leadership change. A node that notices it lost the term cancels its local Worker
-processes and releases its own claims as in a graceful shutdown.
+With the memory queue, a change of master node is handled by these rules:
+
+- **A new term clears claims.** When its term starts, the master node clears all claims of the artifact types it is
+  responsible for, so interrupted invocations can be put again immediately.
+- **A process that succeeds itself does not clear.** When a node loses the term and takes it back with no other node
+  holding it in between, the claims on the rows all belong to its own Worker processes that are still running, and
+  they are not cleared. The decision is based on the Lease row read when the term is acquired: its holder and
+  generation are still the values this process left from its previous term. The holder identity is regenerated every
+  time the process starts, so a restarted process always clears.
+- **A node that lost the term only drains its local queue.** It stops scanning and putting, pops the messages in its
+  local queue and drops them, and neither cancels Worker processes nor releases claims.
+
+Worker processes on a node that lost the term end in one of two ways. Those started before the new term began have
+had their claims cleared; they fail validation at their next business commit and exit. Those started after the new
+term began but before this node noticed the loss hold valid claims; they execute and commit normally, and the new
+master node skips the Scope when it sees the claim.
+
+This changes the behavior of RFC 1515, where a node that loses the term cancels all its Worker processes
+immediately. In this RFC a Worker process whose claim was cleared exits only at its next business commit. Until then
+it may repeat model calls that the new master node makes for the same Scope, for at most the Worker timeout; it
+cannot advance progress, publish, or acknowledge. Until the old node notices the loss, two processes execute at the
+same time, and the concurrency of the artifact type may briefly reach the sum of the two nodes' `max_workers`.
+
+A node gives up its term after a single failed renewal, and the same node often takes it back. Not clearing on
+succession leaves running invocations unaffected in that case.
 
 The queue implementation and the database backend are independent; any combination can be configured. With an
 implementation other than the memory queue, this clearing is not performed, and interrupted invocations wait for claim
@@ -475,7 +495,7 @@ expiry as described in Section 10.
 | A worker node crashes during execution | After the claim expires another node takes over and continues from the progress the processor committed |
 | The business completion is committed and the Worker process crashes afterwards | The claim was cleared in the same transaction; no recovery is needed |
 | An old Worker process resumes after a takeover | Commit validation fails; it cannot advance progress, publish, or acknowledge |
-| The master node changes | No new work is put until a new master node is elected. With the database table or Redis queue, running invocations are unaffected; with the memory queue, claims are cleared and the work is executed again as in Section 9 |
+| The master node changes | No new work is put until a new master node is elected. With the database table or Redis queue, running invocations are unaffected; with the memory queue, Section 9 applies: the new term clears claims and puts the work again, and Worker processes on the old node whose claims were cleared exit at their next commit |
 | The queue is temporarily unavailable | Put and pop fail and resume after recovery; accepted work is not lost |
 | A Scope fails repeatedly | It is retried at backoff intervals, occupies no Worker budget in between, and does not affect other Scopes |
 
@@ -571,6 +591,9 @@ the marker and claim columns.
 - The change lands on the execution path every deployment uses, not on a new side path.
 - Single-process backends access the database at the scan interval even when idle; in RFC 1515 they are entirely
   event-driven.
+- With the memory queue, a node that loses the term no longer cancels its Worker processes. A Worker process whose
+  claim was cleared keeps running until its next business commit and may repeat model calls made by the new master
+  node.
 - Worker budget becomes node-local, and adding nodes raises total concurrency against the model service.
 - The intents table used to store scheduling intent only; this RFC adds execution claims and failure reports to it.
 - In-process observations such as the most recent success and failure become node-local. With several worker nodes,
