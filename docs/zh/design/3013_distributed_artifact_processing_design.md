@@ -91,7 +91,7 @@ Topic Memory 独有。按 Source 区间记录一次处理窗口的尝试次数�
 
 | 常量 | 值 | 含义 |
 |---|---|---|
-| `_OCEANBASE_TICK_SECONDS` | 1.0 | 轮询间隔，不可配置 |
+| `_OCEANBASE_TICK_SECONDS` | 1.0 | 扫描间隔，不可配置 |
 | `_OCEANBASE_LEASE_SECONDS` | 15.0 | Lease 时长 |
 | `_DISCOVERY_PAGE_SIZE` | 100 | 扫描页大小，也是就绪队列上限 |
 | `_DISCOVERY_TIMEOUT_SECONDS` | 2.0 | 一次发现的超时；连续 3 次失败后该制品标记为降级 |
@@ -338,7 +338,7 @@ class ArtifactProcessingQueue(ABC):
 
 - `put` 不重复放入已在队列中的 Scope，尽力而为。已在队列中的消息不被覆盖，放入时间和版本保持原值。
 - `pop` 取出即移除，返回最早放入的若干个；队列为空时返回空，不阻塞。
-- 三个方法都可以失败。调用方记录失败并在下一次轮询重试，不做其他补偿。
+- 三个方法都可以失败。调用方记录失败并在下一次间隔到期时重试，不做其他补偿。
 - 实现类不得在消息中携带 `scope_id`、版本和放入时间以外的内容。
 
 ### 5.2 三个实现类
@@ -379,11 +379,11 @@ Redis 的成员以整数版本开头、冒号分隔，其余部分是 `scope_id`
 ### 5.3 队列长度上限
 
 由 `runtime.artifact_processing_queue_limit` 配置，每个制品默认 100，沿用现有就绪队列的上限。生产循环每次
-轮询最多放入 `上限 - size` 个；队列已满时不扫描。处理一个 Scope 通常要数秒到数分钟，默认值不构成吞吐瓶颈。
+扫描最多放入 `上限 - size` 个；队列已满时不扫描。处理一个 Scope 通常要数秒到数分钟，默认值不构成吞吐瓶颈。
 
 ## 6. 生产循环
 
-对每个制品，每个轮询间隔：
+对每个制品，每个扫描间隔：
 
 ```text
 capacity = queue_limit - queue.size(binding)
@@ -432,7 +432,7 @@ category = blocked:
 
 ## 7. 消费循环
 
-每个 worker 节点，对每个制品，在轮询间隔到期、本地 Worker 进程退出或内存队列被放入时：
+每个 worker 节点，对每个制品，在取出间隔到期、本地 Worker 进程退出或内存队列被放入时：
 
 ```text
 free = max_workers - 本地运行数
@@ -481,18 +481,18 @@ COMMIT
 | 已被登记且未到期 | 不会出现 | 丢弃消息 | 不动 | 由持有登记的一方处理 |
 | 消息的版本与行上不等 | 不存在 | 丢弃消息 | 不动 | 生产循环按当时的状态决定何时放入 |
 | 调用准入过滤拒绝 | 派发前丢弃 | 丢弃消息 | 不动 | 条件变化后再放入 |
-| 登记事务出错 | 不存在 | 丢弃消息 | 不动 | 下次轮询再放入 |
+| 登记事务出错 | 不存在 | 丢弃消息 | 不动 | 下次扫描再放入 |
 
 **Worker 进程运行结束**
 
 | 情况 | 现有实现 | 本设计 | `last_report` | 之后 |
 |---|---|---|---|---|
-| 成功，有完成确认 | 清除内存中的退避记录 | 处理器已在完成事务中清空登记，worker 节点不写 | 清空 | 有新请求则下次轮询放入 |
+| 成功，有完成确认 | 清除内存中的退避记录 | 处理器已在完成事务中清空登记，worker 节点不写 | 清空 | 有新请求则下次扫描放入 |
 | 成功，但没有完成确认 | 按失败处理 | worker 节点写报告 | 写入 `failure`，`missing_durable_acknowledgement` | 按退避重试 |
 | 抛出异常 | 调用 `work_failure`，进入退避 | worker 节点调用 `work_failure` 后写报告 | 写入 `failure` | 按退避重试 |
 | 超时 | 终止进程，按失败处理，另计超时 | worker 节点终止进程后写报告 | 写入 `failure`，`worker_timeout` | 按退避重试 |
 | 进程报告自己被取消（节点未在关闭） | 按失败处理 | 同异常 | 写入 `failure` | 按退避重试 |
-| `CURSOR_CONFLICT` / `HEAD_CONFLICT` | 0.1 秒后重试，不计失败，保留上次错误信息 | worker 节点只清空登记 | 不动 | 下次轮询放入 |
+| `CURSOR_CONFLICT` / `HEAD_CONFLICT` | 0.1 秒后重试，不计失败，保留上次错误信息 | worker 节点只清空登记 | 不动 | 下次扫描放入 |
 | 处理器运行中发现领域阻塞 | 记为阻塞，5 分钟后重查 | worker 节点写报告 | 写入 `blocked`，带阻塞的 `error_code`、`stage` 和 `request_generation` | 5 分钟后重做阻塞检查，或有更新的请求时提前 |
 | 提交时发现登记已不属于自己 | 对应"失去任期" | Worker 进程退出，worker 节点只释放本地额度 | 不动；登记也不动 | 由接手的一方处理 |
 | 终止后无法确认进程退出 | 保留额度，作废任期 | **保留登记**和本地额度，继续尝试终止 | 不动 | 登记到期后可被接手 |
@@ -523,7 +523,7 @@ COMMIT
 
 "成功但没有完成确认"指 Worker 进程正常退出并返回成功，但 `handled_generation` 没有达到本次调用的代次。
 处理器某条分支没有执行确认，或确认事务未真正提交时会出现。不按失败处理的话，该 Scope 仍是待处理，生产循环
-每次轮询都会重新放入，处理器每秒空转一次。按失败处理使它进入退避并留下错误码。此时登记没有被处理器清空，
+每次扫描都会重新放入，处理器每秒空转一次。按失败处理使它进入退避并留下错误码。此时登记没有被处理器清空，
 所以由 worker 节点清空。
 
 `last_report` 的结构：
@@ -645,7 +645,8 @@ Dashboard 的提取诊断（`runtime/extraction_diagnostics.py`）读取本进�
 | `runtime.artifact_processing_queue` | `memory` | 与数据库后端无关，任何组合都可以配置 |
 | `runtime.artifact_processing_queue_redis_url` | 无 | `redis` 时必填；按现有凭证约定处理，不进入日志 |
 | `runtime.artifact_processing_queue_limit` | `100` | 正整数 |
-| `runtime.artifact_processing_poll_interval_seconds` | `1` | 大于 0 |
+| `runtime.artifact_processing_scan_interval_seconds` | `1` | 大于 0 |
+| `runtime.artifact_processing_pop_interval_seconds` | `1` | 大于 0 |
 
 `<制品>_max_workers` 和 `<制品>_worker_timeout_seconds` 名称不变，含义按 RFC 第 4 节变为节点本地。
 
@@ -730,8 +731,9 @@ Scope 完成时 `is_requested` 由 1 变 0，索引中旧的 `(binding, 1, seq)`
 | 现象 | 调整 |
 |---|---|
 | 发现耗时在两次合并之间持续上升，峰值接近发现超时 | 把 intents 表改为更积极的合并档位：`ALTER TABLE pc_artifact_processing_intents SET TABLE_MODE = 'EXTREME'`。代价是主表更频繁地合并 |
-| 数据库上 master 节点的查询占用明显 | 增大 `artifact_processing_poll_interval_seconds`。每个繁忙制品在默认设置下平均每次扫描约 0.1 秒 |
-| 新任务开始得慢 | 减小轮询间隔。任务从被接受到开始执行最多经过约两个轮询间隔 |
+| 数据库上 master 节点的查询占用明显 | 增大 `artifact_processing_scan_interval_seconds`，取出间隔不必跟着调整。每个繁忙制品在默认设置下平均每次扫描约 0.1 秒 |
+| 新任务开始得慢 | 减小扫描间隔或取出间隔。任务从被接受到开始执行，最多经过一个扫描间隔加一个取出间隔 |
+| worker 节点很多，对队列的访问过于频繁 | 增大 `artifact_processing_pop_interval_seconds` |
 | 模型服务被限流 | 按 worker 节点数下调 `<制品>_max_workers` |
 | 节点崩溃后任务很久才被接手 | 下调该制品的 `worker_timeout_seconds`。接手等待约为超时加 60 秒 |
 

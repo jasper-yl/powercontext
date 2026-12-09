@@ -54,7 +54,7 @@ RFC 1515 的 Supervisor 只在持有 Lease 的节点上派发和执行。增加�
 
 ## 发现查询随 Scope 总数变慢
 
-master 节点每个轮询间隔都要查询"哪些 Scope 有未完成的处理请求"。现有查询用 `requested_generation >
+master 节点每个扫描间隔都要查询"哪些 Scope 有未完成的处理请求"。现有查询用 `requested_generation >
 handled_generation` 过滤，这个条件不能使用索引，数据库要读完该制品的全部 intent 行。
 
 在单节点 OceanBase CE 4.3.5.6 上，对 1000 万行的 intents 表实测（没有任何待处理 Scope 时查询一次的耗时）：
@@ -80,7 +80,8 @@ handled_generation` 过滤，这个条件不能使用索引，数据库要读完
 | 队列 | master 节点与 worker 节点之间的通道，可丢失、可重复 |
 | 登记 | worker 节点写在 intent 行上的认领记录，表示"这个 Scope 现在由我处理" |
 | 失败报告 | worker 节点写在 intent 行上的最近一次失败的事实 |
-| 轮询间隔 | master 节点两次扫描之间的时间，现为固定 1 秒 |
+| 扫描间隔 | master 节点两次扫描之间的时间，现为固定 1 秒 |
+| 取出间隔 | 空闲的 worker 节点两次从队列取出之间的时间 |
 | 调度间隔 | 每个制品配置的自动检查周期（interval 或 cron），含义不变 |
 
 ## 本文用到的现有模型
@@ -97,7 +98,7 @@ handled_generation` 过滤，这个条件不能使用索引，数据库要读完
 
 **两种扫描。** master 节点对每个制品做两种扫描：
 
-- 请求扫描：每个轮询间隔一次，找 requested 大于 handled 的 Scope。它们是要执行的工作。
+- 请求扫描：每个扫描间隔一次，找 requested 大于 handled 的 Scope。它们是要执行的工作。
 - 自动扫描：每个调度间隔一次，找 dirty 大于 clean 的 Scope，为它们接受一次处理请求（requested 加一），
   之后由请求扫描发现。
 
@@ -138,7 +139,7 @@ sequenceDiagram
 | worker 节点执行中崩溃 | 登记到期后，master 节点重新放入，其他节点接手 |
 | 旧 Worker 进程在被接手后恢复运行 | 它的登记已被覆盖，后续提交全部失败 |
 
-后台任务可以接受晚一个轮询间隔处理，本文不为缩短这些窗口增加机制。
+后台任务可以接受晚一个扫描间隔处理，本文不为缩短这些窗口增加机制。
 
 ## 部署
 
@@ -203,7 +204,7 @@ size(binding_name) -> int
 
 ```mermaid
 flowchart TD
-    A[轮询开始] --> B{队列未满?}
+    A[扫描开始] --> B{队列未满?}
     B -- 否 --> Z[本轮不扫描该制品]
     B -- 是 --> C[读取一页 is_requested = 1 的行<br/>数量不超过队列剩余容量]
     C --> D{有未到期的登记?}
@@ -289,10 +290,10 @@ RFC 1515 核对持久化的完成确认，缺少确认按失败处理。
 **失败。** worker 节点确认 Worker 进程已经退出后，在一个校验 `claim_token` 的短事务中清空登记并写入
 `last_report`。登记已不属于自己时不写入任何内容。这个事务本身失败时，worker 节点重试；仍然失败则保留登记
 直到到期，不单独清空登记。只清登记而不写报告会让失败的 Scope 绕过退避。Worker 进程正常退出但数据库中没有完成确认，同样按失败
-处理，防止有缺陷的处理器每个轮询间隔空转一次。
+处理，防止有缺陷的处理器每个扫描间隔空转一次。
 
 **进度冲突。** 处理器发现它要修改的制品版本或消费进度已被其他操作改变（RFC 1515 的 `CURSOR_CONFLICT` 和
-`HEAD_CONFLICT`）时放弃本次结果。worker 节点只清空登记，不改动 `last_report`，master 节点在下一次轮询重新
+`HEAD_CONFLICT`）时放弃本次结果。worker 节点只清空登记，不改动 `last_report`，master 节点在下一次扫描重新
 放入。冲突不代表已从之前的失败中恢复，因此保留原有的失败信息。
 
 **无法确认 Worker 进程退出。** 保留登记直到到期，不写报告，并继续占用本地额度。
@@ -384,7 +385,8 @@ RFC 1515 第 6 节以原子进度、版本条件或幂等键保护重复调用�
 | `runtime.artifact_processing_queue` | `memory` | 队列实现类：`memory`、`database`、`redis` |
 | `runtime.artifact_processing_queue_redis_url` | 无 | 选择 `redis` 时必填 |
 | `runtime.artifact_processing_queue_limit` | `100` | 每个制品的队列长度上限 |
-| `runtime.artifact_processing_poll_interval_seconds` | `1` | 轮询间隔。master 节点的扫描和 worker 节点的取出都使用它 |
+| `runtime.artifact_processing_scan_interval_seconds` | `1` | 扫描间隔 |
+| `runtime.artifact_processing_pop_interval_seconds` | `1` | 取出间隔。本地有 Worker 进程结束时 worker 节点立即取出，不等这个间隔 |
 
 同一部署的所有 `all` 和 `background` 节点必须使用相同的队列配置。不配置时，启动和处理流程与今天一致，
 不导入任何队列依赖。
@@ -477,12 +479,13 @@ intents 表保持默认的合并设置；大规模部署可以调整，运维文
 
 # Unresolved questions
 
-- 队列长度上限的默认值和登记到期余量由实现确定，并通过多节点负载测量验证。
-- 维护标记列对写入路径的开销尚未测量。
+- Topic Memory 没有迁移到其他处理器共用的调用辅助类。本文只把它的任期校验逐处替换为登记校验；迁移是否
+  进行、由谁进行尚未确定。
+- 维护标记列和登记列对写入路径的开销尚未测量。
 
 # Future possibilities
 
 - 登记续期，缩短 worker 节点崩溃后的接手时间。
 - 部署级并发上限。
-- 轮询间隔在空闲时自动拉长。
+- 扫描间隔在空闲时自动拉长。
 - 把 Topic Memory 迁移到共用的调用辅助类。
