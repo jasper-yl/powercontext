@@ -259,17 +259,36 @@ Whether a Scope is "already in the queue but not yet popped" is not decided by t
 
 The admission rules of the automatic scan are unchanged (Section 4 of RFC 1515); only the query switches to
 `is_dirty`. The automatic scan's transaction validates the term and locks the scheduling state, and it does not run
-with every scan: the master node keeps the next schedule time of each artifact type in memory and enters the
-transaction only when that time arrives, while an automatic scan is in progress, at the start of a term, or after a
-configuration change. Whether a scan is due is still decided inside the transaction from database time.
+with every scan. The master node keeps the next schedule time of each artifact type in memory and enters the
+transaction only in the following cases, the same on every backend:
+
+- The first time after a term starts.
+- The in-memory next schedule time arrives.
+- An automatic scan is paginating.
+- The previous entry into the transaction failed.
+- The artifact type's configuration is replaced.
+
+Whether a scan is due is still decided inside the transaction from database time.
 
 Scans are triggered the same way on every backend: once per scan interval, and immediately, without waiting for the
 interval, when this process accepts an explicit request or a local Worker process ends. Backoff expiry, claim expiry,
 and block rechecks are all found by the next scan; the master node keeps no timers for them.
 
-This amends Section 8 of RFC 1515, where a single-process backend does no idle polling and is woken by notifications
-and various expiry times. Once backoff is stored on the row, memory no longer holds retry expiry times. Rather than
-computing a separate wake-up time for single-process backends, they use the same loop as multi-process backends.
+This amends Section 8 of RFC 1515 and its existing implementation in two places:
+
+- A single-process backend does no idle polling today and is woken by notifications and various expiry times. Once
+  backoff is stored on the row, memory no longer holds retry expiry times. Rather than computing a separate wake-up
+  time for single-process backends, they use the same loop as multi-process backends.
+- The existing implementation for multi-process backends runs the automatic scan's transaction once per scan interval
+  for each artifact type and validates the term in the request scan. In this RFC the request scan does not validate
+  the term, and the automatic scan's transaction runs only in the cases above, which is what single-process backends
+  do today.
+
+The second amendment changes one behavior. The existing implementation validates the term at every scan interval, so
+a master node that lost its term notices within one scan interval at most. In this RFC it notices when its next Lease
+renewal fails, at most one renewal period later (one third of the Lease duration, 5 seconds by default). Renewal
+itself is unchanged. Extra messages that the old master node puts during this time are corrected by queue
+deduplication and claims.
 
 Only the request scan, block checks, and the queue length query run at every scan interval. Request scans and block
 checks are read-only. They do not validate the Lease term and do not rely on transactional
@@ -431,13 +450,17 @@ happens where it does today. Changes relative to RFC 1515:
   instead of retrying immediately.
 - Every invocation adds one claim write, and every failure adds one report write.
 - Single-process backends also scan periodically at the scan interval and are no longer completely quiet when idle
-  (Section 3). The idle periodic scan only reads; the automatic scan's transaction still runs once per schedule
-  interval, as it does today.
+  (Section 3). The idle periodic scan only reads.
+- The automatic scan's transaction runs once per schedule interval for each artifact type. That matches today's
+  single-process backends; multi-process backends run it once per scan interval today (Section 3).
+- On multi-process backends, a master node that lost its term notices after at most one renewal period; today it
+  notices after at most one scan interval (Section 3).
 
 With the memory queue, the master node clears all claims of the artifact types it is responsible for when its term
 starts. Any claim that still exists at that point belongs to a Worker process of the previous term. Clearing makes
 their later commits fail and lets interrupted invocations recover immediately. The effect is the same as today's
-invalidation of the old term on a leadership change.
+invalidation of the old term on a leadership change. A node that notices it lost the term cancels its local Worker
+processes and releases its own claims as in a graceful shutdown.
 
 The queue implementation and the database backend are independent; any combination can be configured. With an
 implementation other than the memory queue, this clearing is not performed, and interrupted invocations wait for claim
@@ -541,6 +564,8 @@ the marker and claim columns.
   after its claim expires, which is at most about the Worker timeout plus the margin. In RFC 1515 it can be dispatched
   again immediately after a leadership change.
 - No new work is put while the master node changes, for at most about one Lease duration.
+- On multi-process backends, a master node that lost its term stops scanning and putting after at most one renewal
+  period; in the implementation of RFC 1515 it stops after at most one scan interval.
 - Every invocation adds one claim write, and every counter flip adds index maintenance. Single-node deployments bear
   this overhead too.
 - The change lands on the execution path every deployment uses, not on a new side path.
