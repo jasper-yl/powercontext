@@ -8,7 +8,7 @@ description: 让多个节点并发处理同一制品的不同 Scope：master 节
 - Status: Proposed
 - Amends: [RFC 1515：Artifact 后台处理调度](1515_artifact_processing_supervisor.md) 的派发、执行权校验、退避和发现查询
 - Tracking issue: [#3013](https://github.com/oceanbase/powercontext/issues/3013)
-- 详细设计：[系统设计：Artifact 后台处理的多节点消费](../design/3013_distributed_artifact_processing_design.md)
+- 详细设计：[系统设计：Artifact 后台处理的多节点消费](https://github.com/oceanbase/powercontext/blob/master/docs/zh/design/3013_distributed_artifact_processing_design.md)
 
 # Summary
 

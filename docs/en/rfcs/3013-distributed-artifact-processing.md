@@ -10,7 +10,7 @@ description: Let several nodes process different Scopes of the same artifact typ
   [RFC 1515: Artifact Processing Supervisor](1515_artifact_processing_supervisor.md)
 - Tracking issue: [#3013](https://github.com/oceanbase/powercontext/issues/3013)
 - Detailed design (Chinese):
-  [System design: multi-node consumption for Artifact background processing](../../zh/design/3013_distributed_artifact_processing_design.md)
+  [System design: multi-node consumption for Artifact background processing](https://github.com/oceanbase/powercontext/blob/master/docs/zh/design/3013_distributed_artifact_processing_design.md)
 
 # Summary
 
