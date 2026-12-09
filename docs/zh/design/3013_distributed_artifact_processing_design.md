@@ -186,7 +186,8 @@ flowchart LR
 | 失败记录 | 消费循环 | 写入行上的 `last_report` |
 | 积压观测 | 生产循环 | 查询改用标记列 |
 
-每个 `all` 和 `background` 节点都运行消费循环。持有 Lease 的节点额外运行生产循环。失去任期只停止生产循环。
+每个 `all` 和 `background` 节点都运行消费循环。持有 Lease 的节点额外运行生产循环。使用共享队列时，失去任期
+只停止生产循环；使用内存队列时还要取消本地的 Worker 进程（第 9 节）。
 
 ## 4. 数据模型变更
 
@@ -403,9 +404,9 @@ if capacity <= 0: return
 for row in rows:
     游标 = row.pending_sequence
     if row.claim_token 且 row.claim_expires_at > now:      计入"处理中"; continue
-    if 退避未到期(row.last_report, now):                    计入"退避中"; continue
-    if 内存记录该 Scope 被阻塞 且 未到重查时间 且 没有更新的请求:
-                                                           计入"被阻塞"; continue
+    if row.last_report 是 failure 且 退避未到期:            计入"退避中"; continue
+    if (row.last_report 是 blocked 或 内存记录该 Scope 被阻塞)
+       且 未到重查时间 且 没有更新的请求:                   计入"被阻塞"; continue
     if 制品注册了 work_block:
         block = work_block(scope)                          # 独立事务，2 秒超时
         if block: 记录阻塞与重查时间; continue
@@ -417,11 +418,13 @@ if len(rows) < capacity: 游标 = 0                          # 一轮扫完，�
 
 - 游标绕回后，仍处于待处理且未登记的 Scope 会再次被 `put`。已在队列中的由 `put` 去重，丢失的由此补回。
 - 自动扫描的流程不变，只是 `admit` 之后不再直接入队：`admit` 使 `is_requested` 变为 1，由请求扫描发现。
+  它不向队列放入，因此不受队列剩余容量限制，仍按每页 100 行进行。
 - `work_block` 的调用次数由队列剩余容量限定，且只有 Topic Memory 注册了它。
 - 阻塞检查报告阻塞或检查本身出错时，结果只记在生产循环的内存里，不写入 intent 行。消息放入之后才出现的
   阻塞由处理器在运行中发现并报告，与今天相同。
-- 内存中只保留阻塞记录（Scope、阻塞内容、重查时间、当时的请求代次），上限沿用 1000。超出时按现有逻辑安排
-  整体重扫。
+- 内存中只保留生产循环自己检查出的阻塞记录（Scope、阻塞内容、重查时间、当时的请求代次），上限沿用 1000。
+  超出时按现有逻辑安排整体重扫。worker 节点报告的阻塞在行上，不占用这份记录。
+- 到了重查时间的 Scope 不直接放入，而是走到下面的 `work_block` 检查；没有注册该检查的制品直接放入。
 
 ### 6.1 触发时机
 
@@ -458,7 +461,7 @@ category = blocked:
 
 ## 7. 消费循环
 
-每个 worker 节点，对每个制品，在取出间隔到期、本地 Worker 进程退出或内存队列被放入时：
+每个 worker 节点，对每个制品，在取出间隔到期、本地 Worker 进程退出或本进程的生产循环放入之后：
 
 ```text
 free = max_workers - 本地运行数
@@ -538,6 +541,7 @@ COMMIT
 |---|---|---|---|---|
 | 有未到期的登记 | 不存在 | 跳过 | 不动 | 下一轮扫描再看 |
 | `failure` 报告仍在退避时间内 | 内存退避未到期，跳过 | 跳过 | 不动 | 到期后放入 |
+| `blocked` 报告未到重查时间，且没有更新的请求 | 内存阻塞记录未到重查时间，跳过 | 跳过 | 不动 | 到重查时间后重做阻塞检查 |
 | 阻塞检查报告阻塞 | 内存记录，5 分钟后重查 | 相同，记录在生产循环内存 | 不动 | 5 分钟后重查，或有更新的请求时提前 |
 | 阻塞检查出错 | 内存中计一次失败并退避 | 相同，记录在生产循环内存 | 不动 | 按退避重查 |
 
@@ -550,7 +554,7 @@ COMMIT
 
 "成功但没有完成确认"指 Worker 进程正常退出并返回成功，但 `handled_generation` 没有达到本次调用的代次。
 处理器某条分支没有执行确认，或确认事务未真正提交时会出现。不按失败处理的话，该 Scope 仍是待处理，生产循环
-每次扫描都会重新放入，处理器每秒空转一次。按失败处理使它进入退避并留下错误码。此时登记没有被处理器清空，
+每次扫描都会重新放入，处理器每个扫描间隔空转一次。按失败处理使它进入退避并留下错误码。此时登记没有被处理器清空，
 所以由 worker 节点清空。
 
 `last_report` 的结构：
@@ -655,7 +659,9 @@ Dashboard 的提取诊断（`runtime/extraction_diagnostics.py`）读取本进�
 | `retry_wait`, `blocked`, `blocked_wait` | 最近一轮扫描的观察值 | master 节点 |
 | `used_workers`, `available_workers`, `max_workers` | 本节点 | 每个 worker 节点 |
 | `completed`, `failed`, `timeouts` | 本节点累计 | 每个 worker 节点 |
+| `last_success_at`, `last_error`, `last_error_stage`, `last_error_at`, `last_invocation_seconds` | 本节点执行的调用 | 每个 worker 节点 |
 | `oldest_observed_pending_*` | 内存中的首次观察时间 | master 节点 |
+| `discovery_seconds`, `degraded`, `leader`, `supervisor_role` | 生产循环 | 每个节点报告自己是否为 master 节点；发现耗时只有 master 节点有值 |
 
 新增：`dirty_scopes`（`is_dirty` 索引上的计数）、`claimed_observed`（扫描中看到的未到期登记数）、
 `pending_count_truncated`。
@@ -770,7 +776,7 @@ Scope 完成时 `is_requested` 由 1 变 0，索引中旧的 `(binding, 1, seq)`
 |---|---|
 | `persistence/tables.py` | intents 新列和索引；队列表 |
 | `persistence/migrations/` | 新迁移：加列、建索引、回填、建队列表（带退回） |
-| `persistence/processing_intents.py` | 标记列维护；`scan` 改查询并返回新列；`pending_observation` 改查询；新增登记、释放、写报告、清空登记的方法；`acknowledge` 清空登记 |
+| `persistence/processing_intents.py` | 标记列维护；`scan` 改查询并返回新列；`pending_observation` 改查询；新增登记、释放、写报告、清空登记的方法；`acknowledge` 清空登记和报告并推进版本 |
 | `runtime/processing_queue.py`（新） | 抽象类和内存实现 |
 | `persistence/processing_queue.py`（新） | 数据库表实现 |
 | `runtime/processing_queue_redis.py`（新） | Redis 实现，可选依赖 |
