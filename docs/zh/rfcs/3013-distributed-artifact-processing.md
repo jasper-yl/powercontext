@@ -162,6 +162,7 @@ sequenceDiagram
 | `claim_token` | 字符串，可空 | 登记的标识，取本次调用的 `worker_id` |
 | `claim_expires_at` | 时间，可空 | 登记的到期时间 |
 | `last_report` | 规范 JSON，可空 | 最近一次未解决的失败；没有时为空 |
+| `report_generation` | 整数，非空，默认 0 | `last_report` 的版本号。每次给 `last_report` 赋值（写入或清空）加一，从不清零 |
 
 新增两个索引：`(binding_name, is_requested, pending_sequence)` 和 `(binding_name, is_dirty, pending_sequence)`。
 请求扫描和自动扫描分别改用 `is_requested = 1` 和 `is_dirty = 1` 过滤。
@@ -176,8 +177,8 @@ sequenceDiagram
 队列是一个抽象类，每种后端一个实现类：
 
 ```text
-put(binding_name, scope_ids, put_at)
-pop(binding_name, limit) -> [(scope_id, put_at)]
+put(binding_name, [(scope_id, report_generation)], put_at)
+pop(binding_name, limit) -> [(scope_id, report_generation, put_at)]
 size(binding_name) -> int
 ```
 
@@ -185,17 +186,18 @@ size(binding_name) -> int
 - `pop` 由 worker 节点调用，取出即从队列移除，返回最早放入的若干个。
 - `size` 返回该制品当前排队的数量。master 节点用它限制队列长度，只扫描放得下的数量。
 - 队列可以丢失消息、重复投递、不严格保序。实现类不需要提供持久化、确认、重投、可见性超时或延迟投递。
-- 消息只包含 `binding_name`、`scope_id` 和放入时间，不包含业务输入、Source 范围、Prompt、模型结果或请求代次。
-  worker 节点取出后从 intent 行读取当前状态。
+- 消息只包含 `binding_name`、`scope_id`、放入时间，以及放入时 intent 行上的 `report_generation`。它不包含
+  业务输入、Source 范围、Prompt、模型结果或请求代次。worker 节点取出后从 intent 行读取当前状态。
+- `put` 不覆盖已在队列中的消息。消息携带的版本只在登记时比对（第 4 节）。
 - 处理器不接触队列，也不依赖任何队列 SDK。
 
 | 实现类 | `put` 的去重 | 说明 |
 |---|---|---|
 | 内存 | 集合 | 不跨进程。不导入任何外部依赖 |
 | 数据库表 | 主键 `(binding_name, scope_id)` | 表 `pc_artifact_processing_queue`；`pop` 读取最早的若干行并逐行删除，删除成功的一方取得该消息 |
-| Redis | 有序集合的成员唯一性 | 每个制品一个有序集合，分值为放入时间。作为可选依赖安装 |
+| Redis | 有序集合的成员唯一性 | 每个制品一个有序集合，成员由版本和 `scope_id` 组成，分值为放入时间。作为可选依赖安装 |
 
-每个制品的队列长度有上限。达到上限时 master 节点暂停该制品的放入并继续处理其他制品。
+每个制品的队列长度有上限，可配置，默认 100。达到上限时 master 节点暂停该制品的放入并继续处理其他制品。
 
 ## 3. master 节点：生产
 
@@ -240,7 +242,9 @@ flowchart TD
     D -- 否 --> X[丢弃消息]
     D -- 是 --> E{有未到期的登记?}
     E -- 是 --> X
-    E -- 否 --> F{调用准入过滤通过?}
+    E -- 否 --> V{消息的版本等于行上的 report_generation?}
+    V -- 否 --> X
+    V -- 是 --> F{调用准入过滤通过?}
     F -- 否 --> X
     F -- 是 --> G[写入登记并提交]
     G --> H[启动 Worker 进程]
@@ -250,6 +254,8 @@ flowchart TD
 的 Worker 超时和 60 秒余量。同时记下此刻的 `requested_generation`，作为本次调用要确认的代次。
 
 - 先登记者有效。登记未到期时，后来者只能丢弃消息，不能覆盖。
+- 版本比对保证一条消息只在"放入之后 `last_report` 没有变过"时有效。消息排队期间如果有别的调用失败、被阻塞
+  或完成，这条消息被丢弃，由 master 节点按当时的状态决定何时重新放入。worker 节点只比对，不判断退避。
 - 登记到期后可以被新的登记覆盖。
 - 首个版本不续期：一次调用的最长时间已由 Worker 超时（默认 600 秒）限定，余量覆盖超时后的终止等待。
 - 登记事务失败时丢弃消息，由 master 节点之后重新放入。
@@ -281,20 +287,27 @@ RFC 1515 第 5 节关于代次的规则不变：调用只确认登记时记下�
 RFC 1515 核对持久化的完成确认，缺少确认按失败处理。
 
 **失败。** worker 节点确认 Worker 进程已经退出后，在一个校验 `claim_token` 的短事务中清空登记并写入
-`last_report`。登记已不属于自己时不写入任何内容。
+`last_report`。登记已不属于自己时不写入任何内容。Worker 进程正常退出但数据库中没有完成确认，同样按失败
+处理，防止有缺陷的处理器每个轮询间隔空转一次。
+
+**进度冲突。** 处理器发现它要修改的制品版本或消费进度已被其他操作改变（RFC 1515 的 `CURSOR_CONFLICT` 和
+`HEAD_CONFLICT`）时放弃本次结果。worker 节点只清空登记，不改动 `last_report`，master 节点在下一次轮询重新
+放入。冲突不代表已从之前的失败中恢复，因此保留原有的失败信息。
 
 **无法确认 Worker 进程退出。** 保留登记直到到期，不写报告，并继续占用本地额度。
 
-**正常关闭。** worker 节点停止取出，在有限时间内终止 Worker 进程，清空自己的登记，不写报告。
+**正常关闭。** worker 节点停止取出，在有限时间内终止 Worker 进程，清空自己的登记，不写报告。节点处于关闭
+过程中时，不论 Worker 进程返回什么结果，都按正常关闭处理。
 
 `last_report` 的结构固定：
 
 | 字段 | 含义 |
 |---|---|
 | `version` | 结构版本 |
-| `category` | `failure`（真实失败，含超时）、`conflict`（进度冲突）、`blocked`（领域阻塞） |
+| `category` | `failure`（真实失败，含超时和缺少完成确认）、`blocked`（处理器运行中发现的领域阻塞） |
 | `failures` | 连续真实失败次数。只有 `failure` 使它加一 |
 | `failed_at` | 数据库时间 |
+| `request_generation` | 写报告的那次调用所确认的请求代次 |
 | `error_code`, `stage` | 现有的稳定错误词表 |
 | `worker_id`, `trace_id` | 失败调用的标识 |
 
@@ -309,8 +322,7 @@ worker 节点只记录发生了什么，不计算退避，也不决定是否重�
 | `category` | master 节点的处理 |
 |---|---|
 | `failure` | 从 `failed_at` 起按 `failures` 指数退避：30 秒起，30 分钟封顶，抖动由 Scope 和失败次数确定性导出 |
-| `conflict` | 从 `failed_at` 起固定短延迟，不增加失败次数 |
-| `blocked` | 按 RFC 1515 第 7 节等待 5 分钟后重新做阻塞检查；更新的显式请求可以提前重查 |
+| `blocked` | 按 RFC 1515 第 7 节等待 5 分钟后重新做阻塞检查；`requested_generation` 大于报告中的 `request_generation` 时提前重查 |
 
 - 失败次数和失败时间保存在行上，换主和重启后退避继续有效。
 - 重试没有次数上限，不自动跳过失败输入，与 RFC 1515 一致。
@@ -323,7 +335,8 @@ worker 节点只记录发生了什么，不计算退避，也不决定是否重�
 Topic Memory 的处理器直接校验 Supervisor 任期，并把任期身份保存在它的工作额度记录上。本文只做最小替换：
 
 - 它的任期校验改为登记校验，位置不变。
-- 工作额度记录上保存的任期身份改为保存登记标识。"这次尝试是否仍在进行"改为比较该标识与 intent 行上的登记。
+- 工作额度记录上保存的任期身份改为保存登记标识，表结构不变。"这次尝试是否仍在进行"改为比较该标识与
+  intent 行上的登记。
 
 它的工作额度、阻塞和管理员重试（RFC 2018）是该制品独有的领域规则，本文不改变。把它迁移到其他处理器共用的
 调用辅助类是独立的后续工作。
@@ -364,12 +377,13 @@ RFC 1515 第 6 节以原子进度、版本条件或幂等键保护重复调用�
 |---|---|---|
 | `runtime.artifact_processing_queue` | `memory` | 队列实现类：`memory`、`database`、`redis` |
 | `runtime.artifact_processing_queue_redis_url` | 无 | 选择 `redis` 时必填 |
+| `runtime.artifact_processing_queue_limit` | `100` | 每个制品的队列长度上限 |
 | `runtime.artifact_processing_poll_interval_seconds` | `1` | 轮询间隔。master 节点的扫描和 worker 节点的取出都使用它 |
 
 同一部署的所有 `all` 和 `background` 节点必须使用相同的队列配置。不配置时，启动和处理流程与今天一致，
 不导入任何队列依赖。
 
-持久化变更是 intents 表的五个列、两个索引和一张队列表。迁移为现有行回填两个标记列。切换队列实现不需要
+持久化变更是 intents 表的六个列、两个索引和一张队列表。迁移为现有行回填两个标记列。切换队列实现不需要
 迁移数据：队列内容由 master 节点从 intents 重建。
 
 升级到本文的版本，以及切换队列实现，都采用协调停机：停止全部后台节点及其 Worker 进程，再以新版本或新配置
@@ -425,7 +439,6 @@ intents 表保持默认的合并设置；大规模部署可以调整，运维文
 - 改动落在所有部署都在使用的执行路径上，而不是一条新增的旁路。
 - Worker 额度变为节点本地，增加节点会提高对模型服务的总并发。
 - intents 表原本只保存调度意图；本文在其上增加了执行登记和失败报告。
-- 重复消息可能使一个处于退避中的 Scope 提前重试一次：worker 节点登记时不判断退避。
 
 # Rationale and alternatives
 
@@ -440,6 +453,9 @@ intents 表保持默认的合并设置；大规模部署可以调整，运维文
 - **先登记者有效，而不是后登记者覆盖。** 重复消息到达时直接丢弃，不会打断已经在进行的调用。
 - **去重由队列实现类负责，而不是 master 节点记忆或增加查询方法。** 各后端都有天然的去重手段（集合、主键、
   有序集合成员）。master 节点不需要额外状态，换主后也没有需要重建的记录。
+- **消息携带版本，而不是让 worker 节点判断退避。** 重复或滞留的消息可能在 Scope 失败之后才被取到。比对
+  `report_generation` 使这类消息失效，退避规则仍然只有 master 节点一处实现。版本用独立的整数列，而不是复用
+  登记的到期时间或报告中的时间：每个列只有一个含义，释放登记只有一种做法，比较的是整数。
 - **worker 节点记录事实，master 节点决定策略。** 退避规则只有一处实现，单节点和多节点一致；不需要从 worker
   节点到 master 节点的反向通信。
 - **由 worker 节点提交，而不是把结果交回 master 节点。** 处理器自行决定事务划分和进度条件；交回 master 节点
@@ -452,7 +468,7 @@ intents 表保持默认的合并设置；大规模部署可以调整，运维文
 
 # Unresolved questions
 
-- 队列长度上限和登记到期余量的取值由实现确定，并通过多节点负载测量验证。
+- 队列长度上限的默认值和登记到期余量由实现确定，并通过多节点负载测量验证。
 - 维护标记列对写入路径的开销尚未测量。
 
 # Future possibilities

@@ -193,7 +193,8 @@ ALTER TABLE pc_artifact_processing_intents
   ADD COLUMN is_dirty         BOOLEAN NOT NULL DEFAULT 0,
   ADD COLUMN claim_token      VARCHAR(36) NULL,
   ADD COLUMN claim_expires_at DATETIME(6) NULL,
-  ADD COLUMN last_report      MEDIUMBLOB NULL;
+  ADD COLUMN last_report      MEDIUMBLOB NULL,
+  ADD COLUMN report_generation BIGINT NOT NULL DEFAULT 0;
 
 CREATE INDEX ix_pc_processing_intent_requested
   ON pc_artifact_processing_intents (binding_name, is_requested, pending_sequence);
@@ -207,6 +208,8 @@ UPDATE pc_artifact_processing_intents SET is_dirty = 1
 ```
 
 - `last_report` 使用表定义中现有的规范载荷类型 `_canonical_payload_type()`，内容是规范 JSON。
+- `report_generation` 是 `last_report` 的版本号：任何给 `last_report` 赋值的语句（写入或清空）都在同一条
+  `UPDATE` 中把它加一。它不建索引，从不清零。
 - 现有索引 `(binding_name, pending_sequence)` 保留，`max_sequence` 和不带过滤的 `scan` 仍使用它。
 - 回填是一次全表更新，随迁移执行。大表上应分批提交。
 
@@ -261,7 +264,8 @@ SELECT COUNT(*) FROM (
 
 计数达到上限时指标输出上限值，并置一个"已截断"标志。
 
-`scan` 返回的模型增加 `claim_token`、`claim_expires_at` 和 `last_report`，供生产循环判断。
+`scan` 返回的模型增加 `claim_token`、`claim_expires_at`、`last_report` 和 `report_generation`，供生产循环判断
+和放入。
 
 ### 4.4 队列表
 
@@ -270,6 +274,7 @@ CREATE TABLE pc_artifact_processing_queue (
   binding_name VARCHAR(...) NOT NULL,
   scope_id     VARCHAR(...) NOT NULL,
   put_at       DATETIME(6)  NOT NULL,
+  report_generation BIGINT  NOT NULL,
   PRIMARY KEY (binding_name, scope_id),
   KEY ix_pc_processing_queue_put (binding_name, put_at)
 ) TABLE_MODE = 'EXTREME';
@@ -295,10 +300,10 @@ CREATE TABLE pc_artifact_processing_queue (
 
 ### 4.5 Topic Memory 工作额度表
 
-`pc_topic_memory_work_budgets` 增加可空列 `claim_token`。开始一次尝试时写入本次调用的登记标识，不再写入
-`supervisor_group`、`supervisor_generation`、`holder_id`。三个旧列保留，供迁移前的行读取。
+表结构不变。`holder_id` 列是 36 位字符串，开始一次尝试时写入本次调用的登记标识（`worker_id`）；
+`supervisor_group` 和 `supervisor_generation` 写入空值。
 
-"尝试是否仍在进行"的判断改为：额度行的 `claim_token` 等于 intent 行的 `claim_token`，且登记未到期。
+"尝试是否仍在进行"的判断改为：额度行的 `holder_id` 等于 intent 行的 `claim_token`，且登记未到期。
 
 ## 5. 队列
 
@@ -310,14 +315,15 @@ CREATE TABLE pc_artifact_processing_queue (
 @dataclass(frozen=True, slots=True)
 class QueuedScope:
     scope_id: str
-    put_at: datetime          # 数据库时间，由 master 节点在扫描事务中读取
+    report_generation: int    # 放入时 intent 行上的版本
+    put_at: datetime | None   # 数据库时间，由 master 节点在扫描事务中读取；放入时不填
 
 
 class ArtifactProcessingQueue(ABC):
     shared: ClassVar[bool]    # 是否能被其他进程取到
 
     @abstractmethod
-    async def put(self, binding_name: str, scope_ids: Sequence[str], put_at: datetime) -> None: ...
+    async def put(self, binding_name: str, items: Sequence[QueuedScope], put_at: datetime) -> None: ...
 
     @abstractmethod
     async def pop(self, binding_name: str, limit: int) -> tuple[QueuedScope, ...]: ...
@@ -330,17 +336,17 @@ class ArtifactProcessingQueue(ABC):
 
 契约：
 
-- `put` 不重复放入已在队列中的 Scope，尽力而为。
+- `put` 不重复放入已在队列中的 Scope，尽力而为。已在队列中的消息不被覆盖，放入时间和版本保持原值。
 - `pop` 取出即移除，返回最早放入的若干个；队列为空时返回空，不阻塞。
 - 三个方法都可以失败。调用方记录失败并在下一次轮询重试，不做其他补偿。
-- 实现类不得在消息中携带 `scope_id` 和放入时间以外的内容。
+- 实现类不得在消息中携带 `scope_id`、版本和放入时间以外的内容。
 
 ### 5.2 三个实现类
 
 | | 内存 | 数据库表 | Redis |
 |---|---|---|---|
 | `shared` | 否 | 是 | 是 |
-| 存储 | 每个制品一个有序字典 | `pc_artifact_processing_queue` | 每个制品一个有序集合 |
+| 存储 | 每个制品一个有序字典，键为 `scope_id` | `pc_artifact_processing_queue` | 每个制品一个有序集合，成员为 `<版本>:<scope_id>` |
 | `put` | 键不存在时追加 | `INSERT IGNORE` | `ZADD NX`，分值为放入时间 |
 | `pop` | 从头部弹出 | 见下 | `ZPOPMIN` |
 | `size` | 长度 | `COUNT(*)` | `ZCARD` |
@@ -349,7 +355,7 @@ class ArtifactProcessingQueue(ABC):
 数据库表的 `pop`：
 
 ```sql
-SELECT scope_id, put_at FROM pc_artifact_processing_queue
+SELECT scope_id, report_generation, put_at FROM pc_artifact_processing_queue
  WHERE binding_name = :binding ORDER BY put_at LIMIT :over;
 
 -- 对读到的每一行，直到取够 limit：
@@ -362,17 +368,25 @@ DELETE FROM pc_artifact_processing_queue
 
 内存队列的 `put` 之后直接唤醒本进程的消费循环，单进程部署不增加等待。
 
+Redis 的成员以整数版本开头、冒号分隔，其余部分是 `scope_id`，解析没有歧义。`ZADD NX` 使已在队列中的成员
+保持原来的分值，重复放入不会改变它的先后位置。放入时间由 master 节点从数据库读取后传入。
+
+**滞留的旧版本消息。** 一个 Scope 的版本只在有调用登记并结束之后才变化，而登记之前它的消息已被取走。因此
+消息仍在队列中时版本不会变，`put` 不需要更新已有消息。只有队列自身出现重复（例如 Redis 主从切换丢失一次
+删除）才会留下旧版本的消息；它在登记时被丢弃，master 节点之后重新放入。Redis 中此时同一 Scope 可能有新旧
+两个成员并存，处理相同。
+
 ### 5.3 队列长度上限
 
-每个制品 100，沿用现有就绪队列的上限。生产循环每次轮询最多放入 `100 - size` 个。处理一个 Scope 通常要
-数秒到数分钟，这个上限不构成吞吐瓶颈；取值在多节点负载测量后确认。
+由 `runtime.artifact_processing_queue_limit` 配置，每个制品默认 100，沿用现有就绪队列的上限。生产循环每次
+轮询最多放入 `上限 - size` 个；队列已满时不扫描。处理一个 Scope 通常要数秒到数分钟，默认值不构成吞吐瓶颈。
 
 ## 6. 生产循环
 
 对每个制品，每个轮询间隔：
 
 ```text
-capacity = 100 - queue.size(binding)
+capacity = queue_limit - queue.size(binding)
 if capacity <= 0: return
 
 事务（校验任期）:
@@ -388,7 +402,7 @@ for row in rows:
     if 制品注册了 work_block:
         block = work_block(scope)                          # 独立事务，2 秒超时
         if block: 记录阻塞与重查时间; continue
-    to_put.append(row.scope_id)
+    to_put.append((row.scope_id, row.report_generation))
 
 queue.put(binding, to_put, now)
 if len(rows) < capacity: 游标 = 0                          # 一轮扫完，从头开始
@@ -396,7 +410,9 @@ if len(rows) < capacity: 游标 = 0                          # 一轮扫完，�
 
 - 游标绕回后，仍处于待处理且未登记的 Scope 会再次被 `put`。已在队列中的由 `put` 去重，丢失的由此补回。
 - 自动扫描的流程不变，只是 `admit` 之后不再直接入队：`admit` 使 `is_requested` 变为 1，由请求扫描发现。
-- `work_block` 的调用次数由队列剩余容量限定，每次轮询最多 100 次，且只有 Topic Memory 注册了它。
+- `work_block` 的调用次数由队列剩余容量限定，且只有 Topic Memory 注册了它。
+- 阻塞检查报告阻塞或检查本身出错时，结果只记在生产循环的内存里，不写入 intent 行。消息放入之后才出现的
+  阻塞由处理器在运行中发现并报告，与今天相同。
 - 内存中只保留阻塞记录（Scope、阻塞内容、重查时间、当时的请求代次），上限沿用 1000。超出时按现有逻辑安排
   整体重扫。
 
@@ -406,10 +422,9 @@ if len(rows) < capacity: 游标 = 0                          # 一轮扫完，�
 category = failure:
     delay = min(1800, 30 * 2 ** min(failures - 1, 20)) * jitter(scope_id, failures)
     到期时间 = failed_at + delay
-category = conflict:
-    到期时间 = failed_at + 0.1 秒
 category = blocked:
     视为被阻塞，重查时间 = failed_at + 300 秒
+    row.requested_generation > report.request_generation 时立即重查
 ```
 
 `jitter` 是 0.8 到 1.2 之间的值，由 `scope_id` 和 `failures` 的哈希确定性导出。同一次失败在每次扫描、每个
@@ -434,6 +449,7 @@ BEGIN
   now = 数据库时间
   if row 不存在 或 row.requested_generation <= row.handled_generation:   丢弃
   if row.claim_token 且 row.claim_expires_at > now:                      丢弃
+  if row.report_generation != item.report_generation:                    丢弃
   if invocation_scope_filter 拒绝该 Scope:                               丢弃
   worker_id = 新 UUID
   UPDATE intents SET claim_token = worker_id,
@@ -441,23 +457,86 @@ BEGIN
 COMMIT
 ```
 
-`last_report` 在登记时保留，使失败次数跨尝试累计。排队等待时间为 `now - item.put_at`。
+`last_report` 和 `report_generation` 在登记时不变，使失败次数跨尝试累计。排队等待时间为 `now - item.put_at`。
+
+版本比对的含义：这条消息只在"放入之后 `last_report` 没有变过"时有效。worker 节点只做相等比较，不计算退避。
 
 `ArtifactProcessingWorkAssignment` 去掉 `fence` 字段。`worker_id` 同时是登记标识。
 
-### 7.2 Worker 进程退出后的处理
+### 7.2 各种结局的处理
 
-对应现有 `_reap` 的各个分支：
+通用规则：
 
-| 退出结果 | worker 节点的处理 | 写入 `last_report` |
-|---|---|---|
-| 成功，且 `handled_generation` 已达到本次代次 | 无需写入，登记已由处理器清空 | 否 |
-| 成功，但缺少完成确认 | 按失败处理 | `failure`，`missing_durable_acknowledgement` |
-| `CURSOR_CONFLICT` / `HEAD_CONFLICT` | 清空登记 | `conflict` |
-| 处理器抛出领域阻塞 | 清空登记 | `blocked`，带阻塞的 `error_code` 和 `stage` |
-| 异常或超时 | 调用 `work_failure`（如已注册），清空登记 | `failure`，`failures` 加一 |
-| 登记已不属于自己 | 不写入 | 否 |
-| 无法确认进程退出 | 保留登记和本地额度，继续尝试终止 | 否 |
+- **登记**：除标注"保留"的两种，其余结局都清空 `claim_token` 和 `claim_expires_at`。
+- **`report_generation`**：`last_report` 一栏为"写入"或"清空"时加一，"不动"时不变。
+- **失败次数**：只有类别为 `failure` 的写入使 `failures` 加一。`blocked` 沿用原值。
+- **关闭优先**：节点处于关闭过程中时，不论 Worker 进程返回什么，都按"正常关闭"处理。滚动重启不应让正在
+  处理的 Scope 被记一次失败。
+
+**取出后、启动 Worker 进程之前**（登记事务中判断，尚未登记，不涉及清空）
+
+| 情况 | 现有实现 | 本设计 | `last_report` | 之后 |
+|---|---|---|---|---|
+| 已没有未完成的请求 | 派发前丢弃 | 丢弃消息 | 不动 | 结束 |
+| 已被登记且未到期 | 不会出现 | 丢弃消息 | 不动 | 由持有登记的一方处理 |
+| 消息的版本与行上不等 | 不存在 | 丢弃消息 | 不动 | 生产循环按当时的状态决定何时放入 |
+| 调用准入过滤拒绝 | 派发前丢弃 | 丢弃消息 | 不动 | 条件变化后再放入 |
+| 登记事务出错 | 不存在 | 丢弃消息 | 不动 | 下次轮询再放入 |
+
+**Worker 进程运行结束**
+
+| 情况 | 现有实现 | 本设计 | `last_report` | 之后 |
+|---|---|---|---|---|
+| 成功，有完成确认 | 清除内存中的退避记录 | 处理器已在完成事务中清空登记，worker 节点不写 | 清空 | 有新请求则下次轮询放入 |
+| 成功，但没有完成确认 | 按失败处理 | worker 节点写报告 | 写入 `failure`，`missing_durable_acknowledgement` | 按退避重试 |
+| 抛出异常 | 调用 `work_failure`，进入退避 | worker 节点调用 `work_failure` 后写报告 | 写入 `failure` | 按退避重试 |
+| 超时 | 终止进程，按失败处理，另计超时 | worker 节点终止进程后写报告 | 写入 `failure`，`worker_timeout` | 按退避重试 |
+| 进程报告自己被取消（节点未在关闭） | 按失败处理 | 同异常 | 写入 `failure` | 按退避重试 |
+| `CURSOR_CONFLICT` / `HEAD_CONFLICT` | 0.1 秒后重试，不计失败，保留上次错误信息 | worker 节点只清空登记 | 不动 | 下次轮询放入 |
+| 处理器运行中发现领域阻塞 | 记为阻塞，5 分钟后重查 | worker 节点写报告 | 写入 `blocked`，带阻塞的 `error_code`、`stage` 和 `request_generation` | 5 分钟后重做阻塞检查，或有更新的请求时提前 |
+| 提交时发现登记已不属于自己 | 对应"失去任期" | Worker 进程退出，worker 节点只释放本地额度 | 不动；登记也不动 | 由接手的一方处理 |
+| 终止后无法确认进程退出 | 保留额度，作废任期 | **保留登记**和本地额度，继续尝试终止 | 不动 | 登记到期后可被接手 |
+
+**节点层面**
+
+| 情况 | 现有实现 | 本设计 | `last_report` | 之后 |
+|---|---|---|---|---|
+| worker 节点正常关闭 | 取消全部 Worker，丢弃内存状态 | 终止 Worker 进程，清空自己的登记 | 不动 | 其他节点可立即接手 |
+| worker 节点崩溃 | 换主后立即重新派发 | **保留登记** | 不动 | 登记到期后放入 |
+| master 节点更换，共享队列 | 取消旧 Leader 的全部 Worker | 正在执行的调用不受影响 | 不动 | 新任期开始后继续放入 |
+| master 节点更换，内存队列 | 同上 | 新任期清空全部登记；旧节点取消本地 Worker | 不动 | 立即重新放入 |
+
+**生产循环放入之前**（尚无登记）
+
+| 情况 | 现有实现 | 本设计 | `last_report` | 之后 |
+|---|---|---|---|---|
+| 有未到期的登记 | 不存在 | 跳过 | 不动 | 下一轮扫描再看 |
+| `failure` 报告仍在退避时间内 | 内存退避未到期，跳过 | 跳过 | 不动 | 到期后放入 |
+| 阻塞检查报告阻塞 | 内存记录，5 分钟后重查 | 相同，记录在生产循环内存 | 不动 | 5 分钟后重查，或有更新的请求时提前 |
+| 阻塞检查出错 | 内存中计一次失败并退避 | 相同，记录在生产循环内存 | 不动 | 按退避重查 |
+
+由此得到三条不变式：
+
+1. 写入 `last_report` 的只有两类：真实失败写 `failure`，运行中发现阻塞写 `blocked`。
+2. 清空 `last_report` 的只有一种：成功且有完成确认。
+3. 登记不被清空的只有两种：无法确认进程退出、节点崩溃。两者都由登记到期兜底。
+
+"成功但没有完成确认"指 Worker 进程正常退出并返回成功，但 `handled_generation` 没有达到本次调用的代次。
+处理器某条分支没有执行确认，或确认事务未真正提交时会出现。不按失败处理的话，该 Scope 仍是待处理，生产循环
+每次轮询都会重新放入，处理器每秒空转一次。按失败处理使它进入退避并留下错误码。此时登记没有被处理器清空，
+所以由 worker 节点清空。
+
+`last_report` 的结构：
+
+| 字段 | 含义 |
+|---|---|
+| `version` | 结构版本 |
+| `category` | `failure` 或 `blocked` |
+| `failures` | 连续真实失败次数 |
+| `failed_at` | 数据库时间 |
+| `request_generation` | 写报告的那次调用所确认的请求代次 |
+| `error_code`, `stage` | 现有的稳定错误词表 |
+| `worker_id`, `trace_id` | 写报告的那次调用的标识 |
 
 写入事务：
 
@@ -465,13 +544,15 @@ COMMIT
 BEGIN
   row = SELECT ... FOR UPDATE
   if row.claim_token != worker_id: ROLLBACK        # 已被接手
-  UPDATE intents SET claim_token = NULL, claim_expires_at = NULL, last_report = :report
+  UPDATE intents SET claim_token = NULL, claim_expires_at = NULL
+                     [, last_report = :report, report_generation = report_generation + 1]
 COMMIT
 ```
 
-现有的 `LEADERSHIP_LOST` 结果改为表示"登记已丢失"，worker 节点只释放本地额度。
+现有的 `LEADERSHIP_LOST` 结果改为表示"登记已丢失"。
 
-作为兜底，Worker 进程以任何方式退出后，worker 节点都执行一次"登记仍属于自己则清空"。
+作为兜底，Worker 进程以任何方式退出后，worker 节点都执行一次"登记仍属于自己则清空"。写报告的事务失败时，
+登记保留到到期，这一次失败不计入 `failures`。
 
 ## 8. 提交校验的改动
 
@@ -481,7 +562,7 @@ COMMIT
 |---|---|---|
 | `__init__` | 校验 `fence.supervisor_group` 属于本制品 | 删除 |
 | `guard` | `require_fence`，然后 `FOR UPDATE` 读 intent 行 | `FOR UPDATE` 读 intent 行，校验 `claim_token == worker_id` |
-| `complete` | `acknowledge` 后再次 `require_fence` | `acknowledge` 在同一条 `UPDATE` 中清空登记和 `last_report`、更新标记列 |
+| `complete` | `acknowledge` 后再次 `require_fence` | `acknowledge` 在同一条 `UPDATE` 中清空登记和 `last_report`、把 `report_generation` 加一、更新标记列 |
 
 `guard` 原本就锁定 intent 行，校验不增加锁，并少锁一个 Lease 行。
 
@@ -492,7 +573,7 @@ COMMIT
 7 处 `require_fence` 逐一替换为登记校验，位置不变。其中有的事务先锁定 Source head 再锁定 intent 行，校验必须
 留在原位置，提前会颠倒加锁顺序。
 
-`TopicMemoryWorkBudget` 的构造参数从 `fence` 改为登记标识，写入见 4.5。`processing_status.py` 的
+额度仓储的构造参数从 `fence` 改为登记标识，写入见 4.5。`processing_status.py` 的
 `_topic_block` 和 `topic_memory_recovery.py` 中与 Lease 行比较的逻辑改为与 intent 行的登记比较。
 
 ### 8.3 仍然校验任期的地方
@@ -552,6 +633,7 @@ COMMIT
 |---|---|---|
 | `runtime.artifact_processing_queue` | `memory` | 只允许一个宿主进程的后端只接受 `memory` |
 | `runtime.artifact_processing_queue_redis_url` | 无 | `redis` 时必填；按现有凭证约定处理，不进入日志 |
+| `runtime.artifact_processing_queue_limit` | `100` | 正整数 |
 | `runtime.artifact_processing_poll_interval_seconds` | `1` | 大于 0 |
 
 `<制品>_max_workers` 和 `<制品>_worker_timeout_seconds` 名称不变，含义按 RFC 第 4 节变为节点本地。
@@ -648,7 +730,7 @@ Scope 完成时 `is_requested` 由 1 变 0，索引中旧的 `(binding, 1, seq)`
 
 | 文件 | 改动 |
 |---|---|
-| `persistence/tables.py` | intents 新列和索引；队列表；额度表新列 |
+| `persistence/tables.py` | intents 新列和索引；队列表 |
 | `persistence/migrations/` | 新迁移：加列、建索引、回填、建队列表（带退回） |
 | `persistence/processing_intents.py` | 标记列维护；`scan` 改查询并返回新列；`pending_observation` 改查询；新增登记、释放、写报告、清空登记的方法；`acknowledge` 清空登记 |
 | `runtime/processing_queue.py`（新） | 抽象类和内存实现 |
@@ -673,8 +755,10 @@ HTTP 契约：处理状态响应的字段不变，`waiting_capacity` 不再出�
 | 队列契约 | 同一组测试运行于三个实现类：`put` 去重、`pop` 移除且按放入顺序、`size`、空队列、并发 `pop` 不重复交付 |
 | 标记列 | 每个仓储方法之后，标记列与计数器一致；迁移回填正确 |
 | 登记 | 两个消费者同时登记同一 Scope 只有一个成功；到期后可被覆盖；未到期不可覆盖 |
+| 版本比对 | 消息排队期间 Scope 失败、被阻塞或完成后，该消息被丢弃；遇到冲突、正常关闭或登记到期后，该消息仍可登记；三个队列实现类往返后版本值不变 |
+| 结局 | 7.2 中每一行的登记、`last_report` 和 `report_generation` 结果；节点关闭期间返回"被取消"的调用不计失败 |
 | 提交校验 | 登记被覆盖后，旧 Worker 的每一种业务事务都失败，进度、发布和确认均未改变 |
-| 退避 | 失败报告在重启和换主后仍然生效；冲突不增加失败次数；确定性抖动在不同节点一致 |
+| 退避 | 失败报告在重启和换主后仍然生效；冲突不改动报告；确定性抖动在不同节点一致；更新的请求使被阻塞的 Scope 提前重查 |
 | 丢失与重复 | 清空队列、重复放入、取出后丢弃，已接受的工作最终完成且只完成一次 |
 | 多节点 | 两个真实进程在同一数据库上并发处理不同 Scope；终止其中一个后另一个在登记到期后接手 |
 | 兼容 | 不配置队列时不导入 Redis 依赖；现有 Supervisor 行为测试在内存队列下通过 |
@@ -687,7 +771,7 @@ HTTP 契约：处理状态响应的字段不变，`waiting_capacity` 不再出�
 每一步都可以单独合并，前一步不依赖后一步：
 
 1. **标记列和索引。** 加列、回填、改两个扫描查询和积压计数。不改变任何行为，单独解决规模问题。
-2. **登记与失败报告。** 加三列；`ScopeInvocation` 和 Topic Memory 改为登记校验；退避改为读行上的报告。
+2. **登记与失败报告。** 加四列；`ScopeInvocation` 和 Topic Memory 改为登记校验；退避改为读行上的报告。
    此时仍是进程内派发，只有 master 节点执行。
 3. **队列抽象与内存实现。** 拆分生产循环和消费循环，用内存队列连接。行为与第 2 步相同。
 4. **数据库表队列。** 加表和实现类，开放配置。多节点执行从这一步开始可用。
@@ -700,6 +784,5 @@ HTTP 契约：处理状态响应的字段不变，`waiting_capacity` 不再出�
 |---|---|
 | 写入路径开销 | 每次计数器翻转多一次索引维护，每次调用多一次登记写入。未测量，第 1、2 步各自需要给出数据 |
 | 崩溃后的接手等待 | 使用共享队列时最长约为 Worker 超时加 60 秒。续期可以缩短，留作后续 |
-| 退避中的提前重试 | 重复消息可能让退避中的 Scope 被提前登记一次。影响限于一次额外尝试 |
 | 检查约束 | 标记列与计数器的一致性约束需要在三个后端上验证 |
 | 数据库表 `pop` 的竞争 | 多个节点读到同一批队首行。节点很多时落空比例上升，需要在多节点负载中观察 |
