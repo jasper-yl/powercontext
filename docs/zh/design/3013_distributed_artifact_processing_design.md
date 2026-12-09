@@ -551,8 +551,9 @@ COMMIT
 
 现有的 `LEADERSHIP_LOST` 结果改为表示"登记已丢失"。
 
-作为兜底，Worker 进程以任何方式退出后，worker 节点都执行一次"登记仍属于自己则清空"。写报告的事务失败时，
-登记保留到到期，这一次失败不计入 `failures`。
+每种结局对应上表中的一次释放事务，不存在另外的"无条件清空登记"。释放事务失败时 worker 节点重试；仍然
+失败则保留登记直到到期，这一次失败不计入 `failures`。需要写报告的结局不能退化为只清登记，否则失败的 Scope
+会绕过退避。
 
 ## 8. 提交校验的改动
 
@@ -590,7 +591,10 @@ COMMIT
   使用标记列索引，成本只与待处理数量有关。
 - 节点失去任期时取消本地全部 Worker 进程，与今天一致。它们的登记已被新任期清空，继续运行只会浪费。
 
-`shared` 为是时不执行这两项：其他节点上的调用不受换主影响。
+`shared` 为是时不执行这两项：其他节点上的调用不受换主影响。单进程部署选择共享队列也是允许的，代价是
+进程崩溃重启后要等登记到期才能恢复被中断的调用。
+
+数据库表队列的语句按方言提供等价写法（例如"已存在则跳过"的插入），与现有仓储的做法一致。
 
 ## 10. 状态接口与指标
 
@@ -609,6 +613,13 @@ COMMIT
 - 原因 `waiting_capacity` 不再输出：没有哪个节点知道全部节点的额度。
 - `pending_since`（首次观察到待处理的时间）仍是 master 节点内存中的观察，其他节点返回空。
 - `running_seconds` 只有执行该调用的节点知道，其他节点返回空。
+
+Dashboard 的处理状态页通过上述接口取数，模板中的 `running`、`queued`、`retry_wait` 状态继续有效，不需要
+修改；`waiting_capacity` 对应的文案不再被用到。
+
+Dashboard 的提取诊断（`runtime/extraction_diagnostics.py`）读取本进程 `family_status` 中的 `last_success_at`、
+`last_error`、`last_error_at` 和 `supervisor_role`。这些值变为节点本地：多个 worker 节点时，它反映的是提供
+页面的节点自己执行的调用。该页面已将这部分标注为本地观察，本设计不改动它，在文档中说明这一含义。
 
 ### 10.2 `family_status` 的键
 
@@ -631,7 +642,7 @@ COMMIT
 
 | 配置 | 默认 | 校验 |
 |---|---|---|
-| `runtime.artifact_processing_queue` | `memory` | 只允许一个宿主进程的后端只接受 `memory` |
+| `runtime.artifact_processing_queue` | `memory` | 与数据库后端无关，任何组合都可以配置 |
 | `runtime.artifact_processing_queue_redis_url` | 无 | `redis` 时必填；按现有凭证约定处理，不进入日志 |
 | `runtime.artifact_processing_queue_limit` | `100` | 正整数 |
 | `runtime.artifact_processing_poll_interval_seconds` | `1` | 大于 0 |
