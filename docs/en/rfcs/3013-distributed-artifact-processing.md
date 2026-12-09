@@ -258,7 +258,10 @@ Whether a Scope is "already in the queue but not yet popped" is not decided by t
 `put` handles it. The master node keeps no record of "recently put" Scopes.
 
 The admission rules of the automatic scan are unchanged (Section 4 of RFC 1515); only the query switches to
-`is_dirty`.
+`is_dirty`. The automatic scan's transaction validates the term and locks the scheduling state, and it does not run
+with every scan: the master node keeps the next schedule time of each artifact type in memory and enters the
+transaction only when that time arrives, while an automatic scan is in progress, at the start of a term, or after a
+configuration change. Whether a scan is due is still decided inside the transaction from database time.
 
 Scans are triggered the same way on every backend: once per scan interval, and immediately, without waiting for the
 interval, when this process accepts an explicit request or a local Worker process ends. Backoff expiry, claim expiry,
@@ -268,7 +271,8 @@ This amends Section 8 of RFC 1515, where a single-process backend does no idle p
 and various expiry times. Once backoff is stored on the row, memory no longer holds retry expiry times. Rather than
 computing a separate wake-up time for single-process backends, they use the same loop as multi-process backends.
 
-Request scans and block checks are read-only. They do not validate the Lease term and do not rely on transactional
+Only the request scan, block checks, and the queue length query run at every scan interval. Request scans and block
+checks are read-only. They do not validate the Lease term and do not rely on transactional
 consistency. When a scan reads stale data, or an old master node that lost its term keeps putting, the only
 consequence is a few extra or missing messages. Queue deduplication, claims, and the version comparison correct that,
 exactly as they correct duplicates produced by the queue itself.
@@ -427,7 +431,8 @@ happens where it does today. Changes relative to RFC 1515:
   instead of retrying immediately.
 - Every invocation adds one claim write, and every failure adds one report write.
 - Single-process backends also scan periodically at the scan interval and are no longer completely quiet when idle
-  (Section 3).
+  (Section 3). The idle periodic scan only reads; the automatic scan's transaction still runs once per schedule
+  interval, as it does today.
 
 With the memory queue, the master node clears all claims of the artifact types it is responsible for when its term
 starts. Any claim that still exists at that point belongs to a Worker process of the previous term. Clearing makes
