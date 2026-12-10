@@ -1008,75 +1008,162 @@ HTTP 契约：处理状态响应的字段不变，`waiting_capacity` 不再出�
 
 ## 17. 爆炸范围
 
-本节说明改动出问题时会波及什么、波及到哪里为止。结论先行：改动落在所有部署都在使用的调度和执行路径上，
-不是可选的旁路；它不改动任何业务数据的结构和内容，出问题时的后果限于"后台处理停滞、变慢或重复执行"，
-以及一处前台写入路径（17.2）。
+本节用于判断改动的影响面，并据此确定测试要覆盖到哪里。每一项改动列出它波及的调用方和行为、需要回归的
+现有测试，以及需要新增的覆盖。调用方清单来自对代码基线的检索，路径相对于 `src/powercontext/`。
 
-### 17.1 谁会受影响
+总的判断：改动落在所有部署都在使用的调度和执行路径上，不是可选的旁路，不配置队列的默认部署同样走新
+路径。它不改动业务数据的结构和内容。
 
-| 部署 | 是否受影响 | 说明 |
+### 17.1 受影响的部署
+
+| 部署 | 走到的新路径 |
+|---|---|
+| 单进程后端（SQLite、内嵌 seekdb），默认配置 | 标记列扫描、登记校验、行上的退避、周期扫描 |
+| 多进程后端，一个后台节点，默认配置 | 同上，另加自动扫描事务的把关和失去任期的发现时间变化（6.1） |
+| 多进程后端，多个后台节点，内存队列 | 同上，另加内存队列下的换主（第 9 节） |
+| 配置了数据库表或 Redis 队列 | 以上全部，另加多节点执行、队列实现类 |
+| 只有 `api` 角色的节点 | 不运行生产和消费循环，但接受写入和显式请求时维护标记列 |
+
+测试矩阵因此至少要有：SQLite、内嵌 seekdb、OceanBase 三种后端各自的默认配置，以及 OceanBase 上的数据库表
+队列和 Redis 队列。
+
+### 17.2 标记列（实施步骤 1）
+
+intents 的计数器只通过 `builtin/persistence/processing_intents.py` 的仓储方法写入，没有其他模块直接更新这张
+表。因此标记列是否一致，取决于这几个方法和它们的全部调用方：
+
+| 方法 | 调用方 | 所在路径 |
 |---|---|---|
-| 单进程后端，默认配置 | 是 | 不配置队列也走新路径：标记列扫描、登记校验、行上的退避、周期扫描 |
-| 多进程后端，一个后台节点，默认配置 | 是 | 同上 |
-| 多进程后端，多个后台节点，内存队列 | 是 | 同上，另加换主时的新行为（第 9 节） |
-| 配置了数据库表或 Redis 队列 | 是 | 以上全部，另加多节点执行 |
-| 只有 `api` 角色的节点 | 部分 | 不运行生产和消费循环，但它接受写入和显式请求时会维护标记列（17.2） |
+| `mark_dirty_many`、`mark_dirty` | `builtin/persistence/sources.py` | **前台的 Source 写入**，与业务写入同一事务 |
+| | `builtin/artifacts/profile/service.py`、`management.py`、`review.py` | Profile 的写入、管理和审阅 |
+| | `builtin/runtime/processing_discovery.py` | 任期开始时的对账 |
+| | `builtin/persistence/processing_migration.py` | 旧待处理记录的迁移 |
+| `request` | `server/plugins.py`、`builtin/dream/service.py`、`builtin/persistence/topic_memory_recovery.py`、`builtin/persistence/processing_migration.py` | 插件采集、Dream、Topic Memory 管理员重试、迁移 |
+| `admit` | `builtin/runtime/artifact_processing.py` | 自动扫描准入 |
+| `acknowledge` | `builtin/runtime/processing_execution.py`、`builtin/runtime/topic_memory_scope.py` | 所有处理器的完成确认 |
 
-升级需要协调停机（RFC 第 11 节），所有部署在升级时都要经历一次停写维护和迁移回填。
+读取方：`scan` 和 `pending_observation`（Supervisor）、`builtin/runtime/processing_observation.py`（状态查询直接
+读这张表）。
 
-### 17.2 触及的路径
+这一步最需要防的缺陷是标记为 0 而计数器显示待处理：该 Scope 不再被发现，也不报错。其次是 Source 写入
+事务因新增的列写入而失败或变慢，这是本设计唯一触及前台路径的地方。
 
-| 路径 | 改动 | 出问题时波及 |
+| 覆盖 | 内容 |
+|---|---|
+| 回归 | `tests/builtin/persistence/test_processing_intents.py`、`test_processing_storage_backends.py`、`test_processing_pending_age.py`、`test_processing_migration.py`；`tests/builtin/runtime/test_processing_scheduler.py`、`test_profile_automatic_admission.py`；`tests/e2e/test_dashboard_source_consumption.py`、`test_server_metrics_oceanbase.py` |
+| 新增：一致性 | 上表每个方法、每种分支（首次插入、已存在、批量、`increment` 大于 1、`acknowledge` 部分确认、带 `clean_generation` 和不带、`admit` 加一和不加一）之后，两个标记都等于由计数器算出的值。在三种后端上运行 |
+| 新增：端到端 | 经由每个调用方的公开入口（写入 Source、Profile 写入、插件采集请求、Dream 请求、管理员重试）产生的待处理 Scope 都能被请求扫描或自动扫描发现 |
+| 新增：迁移 | 从已发布版本升级后，现有行的标记与计数器一致；重复执行回填结果不变；迁移框架登记的各升级来源都通过 |
+| 新增：查询 | 两个扫描和积压计数在三种后端上使用新索引；积压计数达到上限时输出截断标志 |
+| 测量 | Source 写入事务在加入标记列前后的耗时（第 18 节的"写入路径开销"） |
+
+### 17.3 登记校验与失败报告（实施步骤 2）
+
+任期校验（`require_fence`）今天出现在这些模块，改动后各自的去向：
+
+| 模块 | 今天 | 改动后 |
 |---|---|---|
-| 领域写入（`mark_dirty_many`，与业务写入同一事务） | 同一条 `UPDATE` 多写一个标记列，首次置位时多一次索引维护 | **前台写入**。这条语句失败或变慢会使 Source 写入失败或变慢。这是本设计唯一触及前台路径的地方 |
-| 显式请求（`request`） | 同上 | 接受处理请求的接口 |
-| 发现查询 | 改用标记列索引 | 该制品的全部后台处理 |
-| 处理器的每个业务提交 | 任期校验改为登记校验 | 所有制品的所有后台提交 |
-| 失败后的重试 | 退避从内存改为行上的报告 | 失败 Scope 的重试节奏 |
-| 状态接口、指标 | 数据来源和输出节点变化 | 依赖这些字段的监控、告警和 Dashboard 页面 |
+| `builtin/runtime/processing_execution.py`（`ScopeInvocation`） | 每个业务事务和完成确认 | 登记校验 |
+| `builtin/runtime/topic_memory_scope.py`、`topic_memory_processing.py`、`builtin/persistence/topic_memory_budget.py` | 7 处 | 登记校验 |
+| `builtin/runtime/artifact_processing.py` | 请求扫描、自动扫描、作废任期 | 请求扫描不再校验；其余保留 |
+| `builtin/runtime/processing_discovery.py` | 对账 | 保留 |
 
-不触及：Source 和制品的数据与表结构、召回和检索路径、各处理器的业务流程、模型调用的内容、除处理状态
-之外的 HTTP 接口。
+`ScopeInvocation` 的使用方，即提交方式随之改变的全部处理器：`builtin/runtime/family_processing.py`、
+`atomic_memory_processing.py`、`dream_processing.py`、`relational.py`，`builtin/artifacts/profile/service.py`，
+`builtin/dream/service.py`，`builtin/plugins/collector.py`、`executor.py`。加上不使用它的 Topic Memory，后台
+处理的所有制品都在范围内，包括插件制品。
 
-### 17.3 各实施步骤出问题时的表现和边界
+`ArtifactProcessingWorkAssignment` 去掉 `fence` 字段，波及构造或读取它的模块：上述处理器，以及
+`server/worker_tracing.py`。
 
-| 步骤 | 可能的缺陷 | 表现 | 边界 | 回退 |
-|---|---|---|---|---|
-| 1 标记列和索引 | 标记列与计数器不一致（某条写入路径漏维护，或回填有误） | 标记为 0 而实际待处理的 Scope 不再被发现，**静默停滞**，不报错 | 只影响调度，业务数据不受影响；计数器仍是权威，可据此重新回填 | 回退代码即恢复按计数器过滤的旧查询；新增的列和索引对旧代码无影响 |
-| 1 | 迁移回填在大表上耗时长 | 升级的停写窗口变长 | 只在升级时 | 回填可分批、可重复执行 |
-| 1 | 标记列写入使 `mark_dirty_many` 失败或变慢 | Source 写入失败或变慢 | 前台写入路径 | 回退代码 |
-| 2 登记与失败报告 | 登记校验误拒 | 所有提交被拒绝，**全部制品的后台处理停止**，Worker 进程反复启动又退出 | 不产生错误数据；失败按退避重试，不会空转 | 协调停机后回退代码 |
-| 2 | 登记校验漏放 | 被接手的旧 Worker 进程仍能提交 | 由处理器自身的进度条件、版本条件和幂等键兜底（RFC 1515 第 6 节）；没有这类保护的处理器可能重复发布 | 同上 |
-| 2 | 登记没有被释放 | 该 Scope 停滞到登记到期（Worker 超时加 60 秒） | 单个 Scope，有时间上限 | 无需回退，到期自愈 |
-| 2 | 退避计算错误 | 失败的 Scope 过于频繁地重试，或长时间不重试 | 频繁重试消耗模型额度；每次调用仍受 Worker 额度限制 | 回退代码；旧代码忽略 `last_report` |
-| 2 | Topic Memory 的尝试存活判断错误 | 把正在运行的尝试判为已中断，生成阻塞记录 | 仅 Topic Memory；阻塞需要管理员重试才能解除 | 回退代码后已生成的阻塞记录仍需人工处理 |
-| 3 队列抽象与内存队列 | 生产循环或消费循环的缺陷 | 该节点不再派发新任务 | 已接受的请求保留在 intents 表中，修复后继续 | 回退代码 |
-| 4 数据库表队列 | 队列表上的取出变慢 | 吞吐下降 | 只影响配置了该队列的部署；不影响正确性 | 改回内存队列（协调停机） |
-| 4 | 各节点的队列配置不一致 | 配置为内存队列的节点上，只有 master 节点自己执行；其余节点取不到任务 | 容量下降，不产生错误 | 统一配置 |
-| 5 状态接口和指标 | 指标的含义和输出节点变化 | 按旧含义配置的告警误报或漏报；`waiting_capacity` 不再出现 | 监控侧 | 调整告警规则 |
-| 6 Redis 队列 | Redis 不可用 | 新任务无法放入和取出，后台处理暂停；正在执行的调用继续 | 只影响配置了该队列的部署；已接受的工作不丢失，恢复后继续 | 改回其他队列（协调停机） |
+| 覆盖 | 内容 |
+|---|---|
+| 回归 | `tests/builtin/runtime/test_artifact_processing.py`、`test_family_processing.py`、`test_topic_memory_processing.py`、`test_topic_memory_scope.py`、`test_topic_memory_security.py`、`test_topic_memory_recovery.py`、`test_topic_memory_terminal_frontier.py`、`test_topic_memory_head_conflict.py`、`test_work_continuity.py`、`test_processing_scan_rollback.py`；`tests/builtin/persistence/test_supervision.py`；`tests/e2e/test_artifact_processing_persistence.py`、`test_topic_memory_processing.py`、`test_topic_memory_recovery_migration.py`、`test_artifact_dreaming.py`、`test_atomic_memory_supervisor_generation.py`、`test_rfc2086_worker_acceptance.py`、`test_worker_logging.py`、`test_worker_otlp.py`；`tests/plugin_support.py` 支撑的插件处理测试 |
+| 新增：每个处理器 | 对上面列出的每个处理器：登记有效时能提交；登记被覆盖或清空后，它的每一种业务事务都失败，进度、发布和确认都没有改变 |
+| 新增：结局 | 7.2 每一行的登记、`last_report`、`report_generation` 结果 |
+| 新增：退避 | 失败报告在进程重启和换主后仍生效；冲突不改动报告；抖动在不同节点一致 |
+| 新增：Topic Memory | 额度行与登记比较后，正在运行的尝试不被判为中断；登记到期或被清空后被判为中断；`processing_status.py` 的阻塞展示和 `topic_memory_recovery.py` 的恢复结果与改动前一致 |
+| 新增：追踪和日志 | Worker 进程的日志和追踪中仍有 `worker_id`；原先取自 `fence` 的字段有明确去向 |
 
-回退代码之后再次升级时，标记列在回退期间没有被维护，必须重新执行回填，否则会出现第一行的静默停滞。
-因此回填要实现为可重复执行。
+### 17.4 生产与消费循环、触发、内存队列（实施步骤 3）
 
-### 17.4 运行时的故障域
+`builtin/runtime/artifact_processing.py` 的 Supervisor 被拆分，它的内存状态（就绪队列、退避、阻塞）改变来源。
+波及读取这些状态的模块（17.6），以及依赖现有调度行为的测试。
 
-改动完成后，单个组件故障波及的范围：
+| 行为变化 | 波及 |
+|---|---|
+| 单进程后端改为周期扫描 | SQLite 和内嵌 seekdb 的全部部署；依赖"空闲时不访问数据库"的测试 |
+| 自动扫描事务在所有后端由下次调度时间把关 | 多进程后端的自动处理节奏 |
+| 失去任期的发现时间变长 | 多进程后端换主期间 |
+| 失去任期的节点不取消 Worker 进程 | 内存队列下的换主；依赖"失去任期即取消"的测试 |
+| 阻塞检查从派发前移到放入前 | 仅 Topic Memory（唯一注册 `work_block` 的制品） |
+| 调用准入过滤移到登记事务 | 注册了 `invocation_scope_filter` 的制品（`server/plugins.py`） |
+
+| 覆盖 | 内容 |
+|---|---|
+| 回归 | `tests/builtin/runtime/test_processing_scheduler.py`、`test_artifact_processing.py`、`test_processing_composition.py`、`test_processing_scan_rollback.py`、`test_profile_automatic_admission.py`、`test_processing_observations.py`；`tests/e2e/artifact_supervisor_real.py` 支撑的真实 Supervisor 测试；`tests/e2e/test_topic_memory_privacy.py` |
+| 新增：触发 | 两类后端上：本进程的显式请求立即触发；没有通知时到期的重试在一个扫描间隔内放入；空闲且未到调度时间时不执行写事务；到调度时间后自动扫描在一个扫描间隔内开始 |
+| 新增：内存队列换主 | 9.1 和 9.2 的每种情况：新任期清空；同一进程连任不清空；进程重启后清空；旧节点排空本地队列；两种 Worker 进程的结果 |
+| 新增：阻塞与准入 | 被阻塞的 Scope 不进入队列；更新的请求使它提前重查；准入过滤拒绝的 Scope 不被登记 |
+
+### 17.5 队列实现（实施步骤 4、6）
+
+只影响选择了对应队列的部署。数据库表队列新增一张表；Redis 队列新增一个可选依赖和一个外部服务。
+
+| 覆盖 | 内容 |
+|---|---|
+| 契约 | 同一组测试运行于三个实现类（第 15 节） |
+| 新增：多节点 | 两个真实进程在同一数据库上处理不同 Scope；同一 Scope 被两个节点取到时只有一个执行；终止一个节点后另一个在登记到期后接手 |
+| 新增：队列故障 | 清空队列、重复放入、取出后丢弃、队列连接中断并恢复，已接受的工作最终完成且只完成一次 |
+| 新增：配置 | 不配置时不导入 Redis 依赖；选择 `redis` 而未提供地址时启动失败；任意数据库后端与队列的组合都能启动 |
+| 新增：建表 | 在项目支持的各数据库版本上实际创建队列表，`TABLE_MODE` 被接受或正确退回 |
+
+### 17.6 状态接口与指标（实施步骤 5）
+
+读取 Supervisor 状态的模块：
+
+| 读取的内容 | 模块 |
+|---|---|
+| `family_status` | `builtin/runtime/application.py`、`builtin/runtime/extraction_diagnostics.py`、`server/metrics.py`、`server/operational_metrics.py` |
+| `observe_scope` | `builtin/processing_status.py`、`builtin/runtime/processing_observation.py` |
+| `waiting_capacity` | `builtin/statistics/models.py`，以及由 `openapi/powercontext.yaml` 生成的 `http/_generated/models.py` 和 `schema.py` |
+| `max_workers` | `server/dashboard/runtime.py`、`server/metrics.py`、`server/plugins.py`、`plugins.py` |
+
+对外可见的变化：部署级的数量只由 master 节点输出；各节点的 Worker 计数需要由采集端相加；`waiting_capacity`
+不再出现；Dashboard 的提取诊断变为节点本地；`max_workers` 的含义变为每节点。
+
+| 覆盖 | 内容 |
+|---|---|
+| 回归 | `tests/builtin/test_processing_status.py`；`tests/builtin/runtime/test_extraction_diagnostics.py`、`test_processing_error_metrics.py`、`test_processing_observations.py`；`tests/test_dashboard_artifact_processing.py`、`test_dashboard_processing.py`、`test_dashboard_processing_status.py`、`test_dashboard_runtime_configuration.py`、`test_processing_metrics.py`、`test_operational_metrics.py`、`test_operational_metrics_scaling.py`、`test_metrics_merge.py`、`test_metrics_snapshot_publication.py`、`test_observability_health.py`、`test_runtime_readiness_observations.py`、`test_service_flow_observability.py`；`tests/e2e/test_extraction_diagnostics.py`、`test_server_metrics_oceanbase.py` |
+| 新增：状态 | 10.1 表中每种行状态的返回；非 master 节点也能回答；`pending_since` 和 `running_seconds` 在不掌握它们的节点上为空 |
+| 新增：指标 | 10.2 每个键的来源和输出节点；多副本下部署级数量不重复；积压计数的截断标志 |
+| 契约 | `waiting_capacity` 涉及 OpenAPI 的枚举，改动契约时运行 `make api-generate` 和 `make contract-test` |
+
+### 17.7 运行时的故障域
+
+改动完成后单个组件故障波及的范围。每一行对应一个要做的故障注入测试。
 
 | 故障 | 波及 | 持续 |
 |---|---|---|
-| master 节点宕机 | 所有由它负责的制品不再有新任务放入（`global` 模式下是全部制品）。共享队列下正在执行的调用不受影响 | 到新 master 节点当选，最长约一个 Lease 时长（默认 15 秒） |
+| master 节点宕机 | 它负责的制品不再有新任务放入，`global` 模式下是全部制品。共享队列下正在执行的调用不受影响 | 到新 master 节点当选，最长约一个 Lease 时长（默认 15 秒） |
 | 一个 worker 节点宕机 | 它正在执行的 Scope | 共享队列下到登记到期（默认约 11 分钟）；内存队列下到新任期清空登记 |
 | 队列后端不可用 | 所有制品的新任务。正在执行的调用继续并能提交 | 到队列恢复 |
 | 数据库不可用 | 全部，与今天相同 | 到数据库恢复 |
-| 一个 Scope 反复失败 | 仅该 Scope；按退避占用少量 Worker 额度 | 直到输入或处置变化 |
-| 一个制品的队列满 | 仅该制品暂停放入 | 到消费跟上 |
-| 一个制品的发现查询变慢 | `global` 模式下所有制品共用一个循环，其他制品的扫描被推迟；每次发现有 2 秒超时 | 与今天相同 |
-| `max_workers` 没有按节点数折算 | 对模型服务的并发成倍增加，可能触发限流；与前台共用同一模型额度时会波及前台的模型调用 | 到配置修正 |
+| 一个 Scope 反复失败 | 仅该 Scope | 直到输入或处置变化 |
+| 一个制品的队列满 | 仅该制品暂停放入，其他制品继续 | 到消费跟上 |
+| 一个制品的发现查询变慢或超时 | `global` 模式下所有制品共用一个循环，其他制品的扫描被推迟 | 与今天相同 |
+| `max_workers` 没有按节点数折算 | 对模型服务的并发成倍增加。后台与前台共用同一模型额度时是否波及前台，没有验证 | 到配置修正 |
 
-与今天相比新增的故障域是队列后端（仅在配置了数据库表之外的后端时是一个新的外部依赖），以及 worker 节点
-宕机后较长的接手等待。缩小的是 Lease 行：今天所有 Worker 进程的提交都锁定并校验它，改动后只有 master
-节点的调度写入使用它。
+### 17.8 不在范围内的部分
+
+以下部分没有被改动，测试不需要为本设计扩展覆盖，运行现有回归即可：
+
+- Source 和制品的表结构与内容。
+- 召回、检索和上下文准备路径。
+- 各处理器的输入选择、生成、审阅和发布逻辑。
+- 除处理状态之外的 HTTP 接口。
+- 迁移框架中读取 intents 表的就绪检查（`migrations/server_resources/` 下的几个模块只读取 `scope_id` 和
+  `binding_name`）。
 
 ## 18. 风险与待确认
 
