@@ -964,6 +964,9 @@ Scope 完成时 `is_requested` 由 1 变 0，索引中旧的 `(binding, 1, seq)`
 | `runtime/artifact_processing.py` | 拆分生产循环与消费循环；删除内存就绪队列和退避时间；失去任期时不再取消 Worker，内存队列下排空本地队列并记住上一个任期；`family_status` 和 `observe_scope` 改来源 |
 | `persistence/supervision.py` | `try_acquire` 和 `start_single_process_term` 一并返回取得之前 Lease 行的持有者和代次，供内存队列判断是否连任（9.1） |
 | `runtime/processing_contracts.py` | `ArtifactProcessingWorkAssignment` 去掉 `fence` |
+| `server/worker_tracing.py` | 读取工作指派；随 `fence` 字段的去除调整 |
+| `runtime/processing_discovery.py` | 任期开始时的对账。任期校验保留，经由 `mark_dirty` 维护标记列 |
+| `statistics/models.py`、`server/dashboard/labels.json`、`labels.en.json` | 处理状态原因中的 `waiting_capacity` 不再产生；类型和文案随契约的决定保留或删除 |
 | `runtime/processing_execution.py` | `ScopeInvocation` 改为登记校验 |
 | `runtime/topic_memory_scope.py`、`runtime/topic_memory_processing.py`、`persistence/topic_memory_budget.py` | 7 处校验替换；额度行写登记标识 |
 | `processing_status.py`、`persistence/topic_memory_recovery.py` | 尝试存活判断改为比较登记 |
@@ -1034,16 +1037,25 @@ intents 的计数器只通过 `builtin/persistence/processing_intents.py` 的仓
 
 | 方法 | 调用方 | 所在路径 |
 |---|---|---|
-| `mark_dirty_many`、`mark_dirty` | `builtin/persistence/sources.py` | **前台的 Source 写入**，与业务写入同一事务 |
-| | `builtin/artifacts/profile/service.py`、`management.py`、`review.py` | Profile 的写入、管理和审阅 |
+| `ensure` | `builtin/dream/service.py`、`builtin/artifacts/profile/service.py`、`review.py`、`builtin/persistence/processing_migration.py`；`request` 内部也先调用它 | 首次登记 Scope。它只插入一行，四个计数器和两个标记列都是 0，不接受也不标记任何工作 |
+| `mark_dirty_many` | `builtin/persistence/sources.py`（两处） | **前台的 Source 写入**，与业务写入同一事务 |
+| `mark_dirty` | `builtin/artifacts/profile/service.py`（两处）、`management.py`、`review.py` | Profile 的写入、管理和审阅 |
 | | `builtin/runtime/processing_discovery.py` | 任期开始时的对账 |
 | | `builtin/persistence/processing_migration.py` | 旧待处理记录的迁移 |
-| `request` | `server/plugins.py`、`builtin/dream/service.py`、`builtin/persistence/topic_memory_recovery.py`、`builtin/persistence/processing_migration.py` | 插件采集、Dream、Topic Memory 管理员重试、迁移 |
+| `request` | `server/plugins.py`（两处） | 插件采集 |
+| | `builtin/dream/service.py`（三处） | Dream |
+| | `builtin/runtime/relational.py`（`request_topic_memory_flush`） | Topic Memory 立即刷新 |
+| | `builtin/persistence/topic_memory_recovery.py` | Topic Memory 管理员重试 |
+| | `builtin/persistence/processing_migration.py` | 旧待处理记录的迁移 |
 | `admit` | `builtin/runtime/artifact_processing.py` | 自动扫描准入 |
 | `acknowledge` | `builtin/runtime/processing_execution.py`、`builtin/runtime/topic_memory_scope.py` | 所有处理器的完成确认 |
 
-读取方：`scan` 和 `pending_observation`（Supervisor）、`builtin/runtime/processing_observation.py`（状态查询直接
-读这张表）。
+这张表按两种方式检索后核对一致：按方法名检索调用点，以及列出所有导入该仓储的模块（共 15 个，其余只调用
+`load` 或 `max_sequence`）。
+
+读取方：`scan` 和 `pending_observation`（Supervisor）、`load`（`builtin/processing_status.py`、两个处理器的
+提交校验、迁移框架的就绪检查）、`max_sequence`（`builtin/persistence/supervision.py`），以及直接读这张表的
+`builtin/runtime/processing_observation.py`。
 
 这一步最需要防的缺陷是标记为 0 而计数器显示待处理：该 Scope 不再被发现，也不报错。其次是 Source 写入
 事务因新增的列写入而失败或变慢，这是本设计唯一触及前台路径的地方。
@@ -1051,8 +1063,8 @@ intents 的计数器只通过 `builtin/persistence/processing_intents.py` 的仓
 | 覆盖 | 内容 |
 |---|---|
 | 回归 | `tests/builtin/persistence/test_processing_intents.py`、`test_processing_storage_backends.py`、`test_processing_pending_age.py`、`test_processing_migration.py`；`tests/builtin/runtime/test_processing_scheduler.py`、`test_profile_automatic_admission.py`；`tests/e2e/test_dashboard_source_consumption.py`、`test_server_metrics_oceanbase.py` |
-| 新增：一致性 | 上表每个方法、每种分支（首次插入、已存在、批量、`increment` 大于 1、`acknowledge` 部分确认、带 `clean_generation` 和不带、`admit` 加一和不加一）之后，两个标记都等于由计数器算出的值。在三种后端上运行 |
-| 新增：端到端 | 经由每个调用方的公开入口（写入 Source、Profile 写入、插件采集请求、Dream 请求、管理员重试）产生的待处理 Scope 都能被请求扫描或自动扫描发现 |
+| 新增：一致性 | 上表每个方法、每种分支（`ensure` 新建和已存在、首次插入、已存在、批量、`increment` 大于 1、`acknowledge` 部分确认、带 `clean_generation` 和不带、`admit` 加一和不加一）之后，两个标记都等于由计数器算出的值。在三种后端上运行 |
+| 新增：端到端 | 经由每个调用方的公开入口（写入 Source、Profile 的写入、管理和审阅、插件采集请求、Dream 请求、Topic Memory 立即刷新、Topic Memory 管理员重试、任期开始时的对账）产生的待处理 Scope 都能被请求扫描或自动扫描发现；只经过 `ensure` 的 Scope 不被发现 |
 | 新增：迁移 | 从已发布版本升级后，现有行的标记与计数器一致；重复执行回填结果不变；迁移框架登记的各升级来源都通过 |
 | 新增：查询 | 两个扫描和积压计数在三种后端上使用新索引；积压计数达到上限时输出截断标志 |
 | 测量 | Source 写入事务在加入标记列前后的耗时（第 18 节的"写入路径开销"） |
@@ -1126,7 +1138,7 @@ intents 的计数器只通过 `builtin/persistence/processing_intents.py` 的仓
 |---|---|
 | `family_status` | `builtin/runtime/application.py`、`builtin/runtime/extraction_diagnostics.py`、`server/metrics.py`、`server/operational_metrics.py` |
 | `observe_scope` | `builtin/processing_status.py`、`builtin/runtime/processing_observation.py` |
-| `waiting_capacity` | `builtin/statistics/models.py`，以及由 `openapi/powercontext.yaml` 生成的 `http/_generated/models.py` 和 `schema.py` |
+| `waiting_capacity` | 产生：`builtin/runtime/artifact_processing.py`。类型：`builtin/statistics/models.py`；`openapi/powercontext.yaml` 的枚举及由它生成的 `http/_generated/models.py`、`schema.py`，Desktop 的 `desktop/ui/src/generated/api.d.ts`、`ipc.ts` 和 `desktop/src-tauri/src/transport/wire.rs`。文案：`server/dashboard/labels.json` 和 `labels.en.json`，各三个键（`source_consumption_reason_waiting_capacity`、`auto_clue_waiting_capacity`、`ps_schedule_waiting_capacity`） |
 | `max_workers` | `server/dashboard/runtime.py`、`server/metrics.py`、`server/plugins.py`、`plugins.py` |
 
 对外可见的变化：部署级的数量只由 master 节点输出；各节点的 Worker 计数需要由采集端相加；`waiting_capacity`
@@ -1137,7 +1149,8 @@ intents 的计数器只通过 `builtin/persistence/processing_intents.py` 的仓
 | 回归 | `tests/builtin/test_processing_status.py`；`tests/builtin/runtime/test_extraction_diagnostics.py`、`test_processing_error_metrics.py`、`test_processing_observations.py`；`tests/test_dashboard_artifact_processing.py`、`test_dashboard_processing.py`、`test_dashboard_processing_status.py`、`test_dashboard_runtime_configuration.py`、`test_processing_metrics.py`、`test_operational_metrics.py`、`test_operational_metrics_scaling.py`、`test_metrics_merge.py`、`test_metrics_snapshot_publication.py`、`test_observability_health.py`、`test_runtime_readiness_observations.py`、`test_service_flow_observability.py`；`tests/e2e/test_extraction_diagnostics.py`、`test_server_metrics_oceanbase.py` |
 | 新增：状态 | 10.1 表中每种行状态的返回；非 master 节点也能回答；`pending_since` 和 `running_seconds` 在不掌握它们的节点上为空 |
 | 新增：指标 | 10.2 每个键的来源和输出节点；多副本下部署级数量不重复；积压计数的截断标志 |
-| 契约 | `waiting_capacity` 涉及 OpenAPI 的枚举，改动契约时运行 `make api-generate` 和 `make contract-test` |
+| 契约 | `waiting_capacity` 涉及 OpenAPI 的枚举，改动契约时运行 `make api-generate` 和 `make contract-test`，并重新生成 Desktop 的类型 |
+| 新增：文案 | Dashboard 三处使用 `waiting_capacity` 文案的页面在该原因不再出现后显示正确；两种语言的文案键保持一致 |
 
 ### 17.7 运行时的故障域
 
