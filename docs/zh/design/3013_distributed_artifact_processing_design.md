@@ -151,9 +151,21 @@ Worker 进程收到 `ArtifactProcessingWorkAssignment`（`runtime/processing_con
 
 - `family_status`：Supervisor 的只读属性，每个制品一组数字，来自 `_FamilyState`。`server/metrics.py` 定期把它
   复制为指标快照，`/metrics` 被抓取时只读快照，不访问数据库。
-- `observe_scope(scope_id)`：返回单个 Scope 的调度观察（运行中、排队、退避、阻塞等），数据来自内存。只有
-  本进程是 Leader 时才有结果。`GET /v1/scopes/{scope_id}/processing-status` 和 Dashboard 的处理状态页通过
-  `processing_status.py` 调用它；请求落在非 Leader 节点时这部分为空。
+- 单个 Scope 的处理观察使用同一个模型 `ProcessingObservation`，由两部分组成：
+  - 持久状态：`project_processing_observation` 从 intent 行的四个计数器算出 `pending`（有未完成请求）、
+    `dirty`（有未处理内容）、`acknowledged` 或 `idle`。任何节点都能算。
+  - 调度观察：`observe_scope(scope_id)` 是同步方法，从 Supervisor 的内存返回状态（`running`、`queued`、
+    `retry_wait`、`blocked`、`idle`）和原因。只有本进程是 Leader 时才有结果，否则为空。
+- 两个接口按 Scope 返回这个模型，都调用上面两个函数，组合方式不同：
+
+  | 接口 | 路径 | 组合方式 |
+  |---|---|---|
+  | `GET /v1/scopes/{scope_id}/processing-status`，以及 Dashboard 的处理状态页和 Source 消费页 | `processing_status.py` 的 `status` 和 `source_consumption` | 分成两个字段返回：`invocation` 是持久状态，`executor` 是调度观察 |
+  | `POST /v1/stats` 带 `include_processing` 时的 `by_scope[].processing` | `runtime/processing_observation.py` 的 `observe_processing` | 一次查询读出所选 Scope 的全部 intent 行，再用 `merge_processing_observation` 把两部分合成一条：调度观察为 `idle` 时状态取持久状态 |
+
+- 原因的枚举有 8 个值。`waiting_capacity` 在 Scope 已排队且本节点 Worker 额度用完时产生。`waiting_schedule`
+  今天没有任何代码产生：它原先在制品配置了定时扫描时对该制品下所有空闲的 Scope 输出，连没有任何内容的
+  Scope 也带着它和下次扫描时间，因此被移除，枚举值和 Dashboard 文案保留了下来。
 
 ## 3. 总体结构
 
@@ -751,22 +763,53 @@ UPDATE pc_artifact_processing_intents SET claim_token = NULL, claim_expires_at =
 
 ### 10.1 单个 Scope 的状态
 
-`observe_scope` 改为读取 intent 行，任何节点都能回答：
+调度观察改为从 intent 行计算。2.5 的两条路径都已经读出了 intent 行，因此新增一个与
+`project_processing_observation` 并列的纯函数，输入是这一行、制品的配置和当前时间，不增加查询；
+`POST /v1/stats` 仍然是一次查询读出全部所选 Scope。`observe_scope` 保持同步，只补充本节点内存里才有的两个值
+（`running_seconds`、`pending_since`）。两个接口的结果因此由同一个函数决定，任何运行后台处理的节点都能回答。
 
-| 行的状态 | 返回 |
+按顺序匹配第一条：
+
+| 行的状态 | 状态 | 原因 | 其他字段 |
+|---|---|---|---|
+| 登记未到期 | `running` | `executing` | `worker_id` 为 `claim_token` |
+| 无登记，`last_report.category = failure` 且退避未到期 | `retry_wait` | `retry_backoff` | 失败次数、错误码、下次检查时间 |
+| 无登记，`last_report.category = blocked` | `blocked` | `policy_block` | 阻塞码 |
+| `is_requested = 1`，其他 | `queued` | `waiting_dispatch` | |
+| `is_requested = 0`，`is_dirty = 1`，制品配置了定时扫描 | `dirty` | `waiting_schedule` | 下次检查时间为空 |
+| `is_requested = 0`，`is_dirty = 1`，制品没有配置定时扫描 | `dirty` | `idle` | |
+| `is_requested = 0`，`is_dirty = 0` | `idle` | `idle` | |
+
+"配置了定时扫描"指制品的 `automatic_processing_interval` 或 `cron` 不为空，每个节点都能从自己的配置读到。
+
+有未处理内容但还没有请求的 Scope（第五、六行）不显示为空闲。两个接口上它的结果：
+
+| 接口 | 结果 |
 |---|---|
-| 登记未到期 | `running`，`worker_id` 为 `claim_token` |
-| 无登记，`last_report.category = failure` 且未到期 | `retry_wait`，带失败次数、错误码、下次检查时间 |
-| 无登记，`last_report.category = blocked` | `blocked`，带阻塞码 |
-| `is_requested = 1`，其他 | `queued`，原因 `waiting_dispatch` |
-| `is_requested = 0` | `idle` |
+| `processing-status` | 顶层状态 `pending`（现有逻辑：`invocation` 为 `dirty` 即算有工作）；`invocation.state = dirty`；`executor.state = dirty`，原因如上表 |
+| `POST /v1/stats` | 合并后 `state = dirty`，原因如上表 |
 
-- 原因 `waiting_capacity` 不再输出：没有哪个节点知道全部节点的额度。
+今天这种 Scope 在 Leader 节点上的调度观察是 `idle` / `idle`，合并后是 `dirty` / `idle`。
+
+- `waiting_schedule` 只在这一行本身有未处理内容、且制品确实有定时扫描时输出，含义是"等待该制品的下一次自动
+  扫描为它创建请求"。没有内容的 Scope 仍然是 `idle`，不带这个原因。下次检查时间不填：下次调度时间属于制品，
+  只在 master 节点的内存里，不是这个 Scope 的属性。自动扫描到期后没有为它创建请求的 Scope（例如内容还不够
+  一批）继续显示这一行。
+- `waiting_capacity` 不再产生。Scope 的状态只由它自己的一行决定（`is_requested`、`is_dirty`、登记、上次
+  报告），容量是制品级的信息，不挂在 Scope 上。想知道是不是处理不过来，看 10.2 的队列长度（`ready`）和各
+  节点的 Worker 占用（`used_workers`、`available_workers`）。枚举值和 Dashboard 文案保留不删，HTTP 契约不变。
+- 判断登记和退避是否到期使用调用方已有的当前时间。它只影响显示，不决定是否执行。
 - `pending_since`（首次观察到待处理的时间）仍是 master 节点内存中的观察，其他节点返回空。
 - `running_seconds` 只有执行该调用的节点知道，其他节点返回空。
+- 没有运行后台处理的节点（没有 Supervisor）与今天一样只返回持久状态，原因为 `unobserved`。
 
-Dashboard 的处理状态页通过上述接口取数，模板中的 `running`、`queued`、`retry_wait` 状态继续有效，不需要
-修改；`waiting_capacity` 对应的文案不再被用到。
+Dashboard 的处理状态页和 Source 消费页通过 `processing-status` 取数，模板按状态和原因取文案。`dirty` 状态
+（`ps_exec_dirty`）和 `waiting_schedule` 原因（`ps_schedule_waiting_schedule`、
+`source_consumption_reason_waiting_schedule`）已有文案。自动状态页按 `auto_clue_<原因>` 取文案，没有
+`auto_clue_waiting_schedule`，会落到通用文案 `auto_clue_local`（"目前只确认本进程的调度状态"），需要在两种
+语言中新增这个键。`waiting_capacity` 的三条文案不再被用到。现有文案中"本进程""本地"的说法（如
+`ps_exec_queued` 的"已在本进程排队"、`ps_schedule_idle`、`source_consumption_reason_idle`、`auto_clue_local`）
+在观察改为来自 intent 行之后不再准确，两种语言都要改写。
 
 Dashboard 的提取诊断（`runtime/extraction_diagnostics.py`）读取本进程 `family_status` 中的 `last_success_at`、
 `last_error`、`last_error_at` 和 `supervisor_role`。这些值变为节点本地：多个 worker 节点时，它反映的是提供
@@ -961,21 +1004,22 @@ Scope 完成时 `is_requested` 由 1 变 0，索引中旧的 `(binding, 1, seq)`
 | `runtime/processing_queue.py`（新） | 抽象类和内存实现 |
 | `persistence/processing_queue.py`（新） | 数据库表实现 |
 | `runtime/processing_queue_redis.py`（新） | Redis 实现，可选依赖 |
-| `runtime/artifact_processing.py` | 拆分生产循环与消费循环；删除内存就绪队列和退避时间；失去任期时不再取消 Worker，内存队列下排空本地队列并记住上一个任期；`family_status` 和 `observe_scope` 改来源 |
+| `runtime/artifact_processing.py` | 拆分生产循环与消费循环；删除内存就绪队列和退避时间；失去任期时不再取消 Worker，内存队列下排空本地队列并记住上一个任期；`family_status` 改来源；`observe_scope` 只保留本节点内存中的 `running_seconds` 和 `pending_since` |
 | `persistence/supervision.py` | `try_acquire` 和 `start_single_process_term` 一并返回取得之前 Lease 行的持有者和代次，供内存队列判断是否连任（9.1） |
 | `runtime/processing_contracts.py` | `ArtifactProcessingWorkAssignment` 去掉 `fence` |
 | `server/worker_tracing.py` | 读取工作指派；随 `fence` 字段的去除调整 |
 | `runtime/processing_discovery.py` | 任期开始时的对账。任期校验保留，经由 `mark_dirty` 维护标记列 |
-| `statistics/models.py`、`server/dashboard/labels.json`、`labels.en.json` | 处理状态原因中的 `waiting_capacity` 不再产生；类型和文案随契约的决定保留或删除 |
+| `runtime/processing_observation.py` | 新增从 intent 行计算调度观察的函数（10.1）；`observe_processing` 用它，再合并 `observe_scope` 的本地值 |
+| `statistics/models.py`、`server/dashboard/labels.json`、`labels.en.json` | 类型不改：`waiting_capacity` 不再产生但保留，`waiting_schedule` 重新产生。文案：改写带"本进程""本地"的调度文案，新增 `auto_clue_waiting_schedule`，`waiting_capacity` 的三条保留 |
 | `runtime/processing_execution.py` | `ScopeInvocation` 改为登记校验 |
 | `runtime/topic_memory_scope.py`、`runtime/topic_memory_processing.py`、`persistence/topic_memory_budget.py` | 7 处校验替换；额度行写登记标识 |
-| `processing_status.py`、`persistence/topic_memory_recovery.py` | 尝试存活判断改为比较登记 |
+| `processing_status.py`、`persistence/topic_memory_recovery.py` | 尝试存活判断改为比较登记；`processing_status.py` 的 `executor` 改用从 intent 行计算的调度观察 |
 | `runtime/config.py`、`runtime/composition.py` | 新配置；按配置构造队列；每个后台节点启动消费循环 |
 | `server/operational_metrics.py` | 新增和调整的指标 |
 | 两种语言的配置、可观测性、部署文档 | 新配置、指标含义、调优指导、`max_workers` 含义变化 |
 
-HTTP 契约：处理状态响应的字段不变，`waiting_capacity` 不再出现。是否需要修改 `openapi/powercontext.yaml`
-的枚举说明在实现时确认。
+HTTP 契约：`openapi/powercontext.yaml` 不修改。处理状态响应的字段和枚举不变；行为上 `waiting_capacity` 不再
+出现，`waiting_schedule` 重新出现，调度观察的状态可以取 `dirty`。
 
 ## 15. 测试
 
@@ -1137,20 +1181,21 @@ intents 的计数器只通过 `builtin/persistence/processing_intents.py` 的仓
 | 读取的内容 | 模块 |
 |---|---|
 | `family_status` | `builtin/runtime/application.py`、`builtin/runtime/extraction_diagnostics.py`、`server/metrics.py`、`server/operational_metrics.py` |
-| `observe_scope` | `builtin/processing_status.py`、`builtin/runtime/processing_observation.py` |
+| `observe_scope` 和调度观察 | `builtin/processing_status.py`（`processing-status` 接口、Dashboard 的处理状态页和 Source 消费页）、`builtin/runtime/processing_observation.py`（`POST /v1/stats` 的 `by_scope[].processing`） |
 | `waiting_capacity` | 产生：`builtin/runtime/artifact_processing.py`。类型：`builtin/statistics/models.py`；`openapi/powercontext.yaml` 的枚举及由它生成的 `http/_generated/models.py`、`schema.py`，Desktop 的 `desktop/ui/src/generated/api.d.ts`、`ipc.ts` 和 `desktop/src-tauri/src/transport/wire.rs`。文案：`server/dashboard/labels.json` 和 `labels.en.json`，各三个键（`source_consumption_reason_waiting_capacity`、`auto_clue_waiting_capacity`、`ps_schedule_waiting_capacity`） |
 | `max_workers` | `server/dashboard/runtime.py`、`server/metrics.py`、`server/plugins.py`、`plugins.py` |
 
 对外可见的变化：部署级的数量只由 master 节点输出；各节点的 Worker 计数需要由采集端相加；`waiting_capacity`
-不再出现；Dashboard 的提取诊断变为节点本地；`max_workers` 的含义变为每节点。
+不再出现；有未处理内容、在等定时扫描的 Scope 原因变为 `waiting_schedule`，调度观察的状态为 `dirty`；Dashboard 的
+提取诊断变为节点本地；`max_workers` 的含义变为每节点。
 
 | 覆盖 | 内容 |
 |---|---|
 | 回归 | `tests/builtin/test_processing_status.py`；`tests/builtin/runtime/test_extraction_diagnostics.py`、`test_processing_error_metrics.py`、`test_processing_observations.py`；`tests/test_dashboard_artifact_processing.py`、`test_dashboard_processing.py`、`test_dashboard_processing_status.py`、`test_dashboard_runtime_configuration.py`、`test_processing_metrics.py`、`test_operational_metrics.py`、`test_operational_metrics_scaling.py`、`test_metrics_merge.py`、`test_metrics_snapshot_publication.py`、`test_observability_health.py`、`test_runtime_readiness_observations.py`、`test_service_flow_observability.py`；`tests/e2e/test_extraction_diagnostics.py`、`test_server_metrics_oceanbase.py` |
-| 新增：状态 | 10.1 表中每种行状态的返回；非 master 节点也能回答；`pending_since` 和 `running_seconds` 在不掌握它们的节点上为空 |
+| 新增：状态 | 10.1 表中每种行状态的返回，在 `processing-status` 和 `POST /v1/stats` 两个接口上各验证一遍，结果一致；非 master 节点也能回答；`pending_since` 和 `running_seconds` 在不掌握它们的节点上为空；没有任何内容的 Scope 在配置了定时扫描的制品下仍是 `idle`，下次检查时间为空（现有测试 `test_periodic_binding_with_an_active_scope_leaves_an_empty_scope_idle` 继续通过）；`POST /v1/stats` 选中多个 Scope 时查询次数不随 Scope 数增加 |
 | 新增：指标 | 10.2 每个键的来源和输出节点；多副本下部署级数量不重复；积压计数的截断标志 |
-| 契约 | `waiting_capacity` 涉及 OpenAPI 的枚举，改动契约时运行 `make api-generate` 和 `make contract-test`，并重新生成 Desktop 的类型 |
-| 新增：文案 | Dashboard 三处使用 `waiting_capacity` 文案的页面在该原因不再出现后显示正确；两种语言的文案键保持一致 |
+| 契约 | 枚举不改，`make contract-test` 继续通过；Worker 全部占满时排队的 Scope 返回 `waiting_dispatch`，任何情况下不返回 `waiting_capacity` |
+| 新增：文案 | Dashboard 的处理状态页、Source 消费页和自动状态页对 `dirty` / `waiting_schedule` 显示正确；自动状态页使用新增的 `auto_clue_waiting_schedule`；改写后的文案不再称观察来自本进程；两种语言的文案键保持一致 |
 
 ### 17.7 运行时的故障域
 
