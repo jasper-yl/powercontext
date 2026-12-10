@@ -143,8 +143,8 @@ Worker 进程收到 `ArtifactProcessingWorkAssignment`（`runtime/processing_con
 |---|---|---|
 | `automatic_scope_filter` | Profile | 自动扫描准入时过滤 Scope |
 | `invocation_scope_filter` | 部分制品 | 派发前确认 Scope 仍允许调用 |
-| `work_block` | 仅 Topic Memory | 派发前的领域阻塞检查，读 metadata，不调用模型 |
-| `work_failure` | 仅 Topic Memory | 失败后保存领域诊断 |
+| `work_block` | 仅 Topic Memory | 派发前的领域阻塞检查，不调用模型。它在 Supervisor 校验任期的事务中、确认本地没有运行该 Scope 之后被调用，按"Worker 已停止"判断，发现额度耗尽时会插入阻塞记录（`pc_topic_memory_work_blocks`），不是只读操作 |
+| `work_failure` | 仅 Topic Memory | 失败后在校验任期的事务中保存领域诊断：写入当前额度行的结束时间和错误码。Supervisor 调用它时不传尝试标识 |
 | `pending_provider` | 部分制品 | 任期开始时对账，补登记遗漏的 intent |
 
 ### 2.5 状态与指标
@@ -204,7 +204,7 @@ flowchart LR
 | 竞选、续租 | 生产循环 | 不变 |
 | 请求扫描、自动扫描 | 生产循环 | 查询改用标记列；结果 `put` 到队列，不再进内存就绪队列 |
 | 退避判断 | 生产循环 | 由读取行上的 `last_report` 计算，不再保存在内存 |
-| 领域阻塞检查 | 生产循环 | 从派发前移到放入前，重查时间仍在内存 |
+| 领域阻塞检查 | 消费循环 | 在登记之后、启动 Worker 进程之前，由持有登记的节点执行（7.3）；结果写入行上的 `last_report`，生产循环只读报告 |
 | 调用准入过滤 | 消费循环 | 在登记事务中执行 |
 | 启动、超时、终止、回收 Worker 进程 | 消费循环 | 每个 worker 节点各自进行 |
 | 失败记录 | 消费循环 | 写入行上的 `last_report` |
@@ -428,18 +428,15 @@ for row in rows:
     游标 = row.pending_sequence
     if row.claim_token 且 row.claim_expires_at > now:      计入"处理中"; continue
     if row.last_report 是 failure 且 退避未到期:            计入"退避中"; continue
-    if (row.last_report 是 blocked 或 内存记录该 Scope 被阻塞)
+    if row.last_report 是 blocked
        且 未到重查时间 且 没有更新的请求:                   计入"被阻塞"; continue
-    if 制品注册了 work_block:
-        block = work_block(scope)                          # 只读，2 秒超时，不校验任期
-        if block: 记录阻塞与重查时间; continue
     to_put.append((row.scope_id, row.report_generation))
 
 queue.put(binding, to_put, now)
 if len(rows) < capacity: 游标 = 0                          # 一轮扫完，从头开始
 ```
 
-请求扫描和阻塞检查都不校验任期，也不需要事务提供的一致性。扫描只读取 intents 并向队列放入，读到过时的
+请求扫描不校验任期，也不需要事务提供的一致性。扫描只读取 intents 并向队列放入，读到过时的
 数据与队列出现重复是同一类问题，由同一套机制纠正：
 
 | 读到的情况 | 后果 | 纠正 |
@@ -453,12 +450,12 @@ if len(rows) < capacity: 游标 = 0                          # 一轮扫完，�
 - 游标绕回后，仍处于待处理且未登记的 Scope 会再次被 `put`。已在队列中的由 `put` 去重，丢失的由此补回。
 - 自动扫描的流程不变，只是 `admit` 之后不再直接入队：`admit` 使 `is_requested` 变为 1，由请求扫描发现。
   它不向队列放入，因此不受队列剩余容量限制，仍按每页 100 行进行。
-- `work_block` 的调用次数由队列剩余容量限定，且只有 Topic Memory 注册了它。
-- 阻塞检查报告阻塞或检查本身出错时，结果只记在生产循环的内存里，不写入 intent 行。消息放入之后才出现的
-  阻塞由处理器在运行中发现并报告，与今天相同。
-- 内存中只保留生产循环自己检查出的阻塞记录（Scope、阻塞内容、重查时间、当时的请求代次），上限沿用 1000。
-  超出时按现有逻辑安排整体重扫。worker 节点报告的阻塞在行上，不占用这份记录。
-- 到了重查时间的 Scope 不直接放入，而是走到下面的 `work_block` 检查；没有注册该检查的制品直接放入。
+- 生产循环不调用 `work_block`。该检查会插入阻塞记录，并以"这个 Scope 当前没有执行者"为前提；生产循环读到
+  "没有登记"之后，其他节点可能已经登记并开始最后一次额度内的尝试，凭扫描时的状态会把它误记为阻塞。检查
+  改由持有登记的 worker 节点执行（7.3），生产循环只读取行上的 `blocked` 报告。
+- 生产循环的内存中不再有阻塞记录，原有的 1000 条上限和超出后的整体重扫随之删除。
+- 到了重查时间的 Scope 重新放入，由取得登记的 worker 节点重做检查。仍被阻塞的 Scope 每 5 分钟发生一次
+  放入、登记和检查，不启动 Worker 进程。
 
 ### 6.1 触发时机
 
@@ -530,7 +527,7 @@ category = blocked:
 free = max_workers - 本地运行数
 if free <= 0: return
 for item in queue.pop(binding, free):
-    登记(item)  →  成功则启动 Worker 进程
+    登记(item)  →  成功则做阻塞检查(7.3)  →  未被阻塞则启动 Worker 进程
 ```
 
 ### 7.1 登记事务
@@ -575,17 +572,26 @@ COMMIT
 | 调用准入过滤拒绝 | 派发前丢弃 | 丢弃消息 | 不动 | 条件变化后再放入 |
 | 登记事务出错 | 不存在 | 丢弃消息 | 不动 | 下次扫描再放入 |
 
+**登记之后、启动 Worker 进程之前**（7.3，仅注册了 `work_block` 的制品）
+
+| 情况 | 现有实现 | 本设计 | `last_report` | 之后 |
+|---|---|---|---|---|
+| 阻塞检查通过 | 派发 | 启动 Worker 进程 | 不动 | 进入下表 |
+| 阻塞检查报告阻塞 | 内存记录，5 分钟后重查 | 同一事务写报告并清空登记，不启动 Worker 进程 | 写入 `blocked`，带阻塞的 `error_code`、`stage` 和 `request_generation` | 5 分钟后重新放入并重做检查，或有更新的请求时提前 |
+| 阻塞检查出错或超时 | 内存中计一次失败并退避 | 按失败写报告并清空登记 | 写入 `failure` | 按退避重试 |
+| 检查事务中发现登记已不属于自己 | 对应"失去任期" | 事务回滚，释放本地额度 | 不动；登记也不动 | 由接手的一方处理 |
+
 **Worker 进程运行结束**
 
 | 情况 | 现有实现 | 本设计 | `last_report` | 之后 |
 |---|---|---|---|---|
 | 成功，有完成确认 | 清除内存中的退避记录 | 处理器已在完成事务中清空登记，worker 节点不写 | 清空 | 有新请求则下次扫描放入 |
 | 成功，但没有完成确认 | 按失败处理 | worker 节点写报告 | 写入 `failure`，`missing_durable_acknowledgement` | 按退避重试 |
-| 抛出异常 | 调用 `work_failure`，进入退避 | worker 节点调用 `work_failure` 后写报告 | 写入 `failure` | 按退避重试 |
+| 抛出异常 | 调用 `work_failure`，进入退避 | worker 节点在写报告的事务中调用 `work_failure`（7.3） | 写入 `failure` | 按退避重试 |
 | 超时 | 终止进程，按失败处理，另计超时 | worker 节点终止进程后写报告 | 写入 `failure`，`worker_timeout` | 按退避重试 |
 | 进程报告自己被取消（节点未在关闭） | 按失败处理 | 同异常 | 写入 `failure` | 按退避重试 |
 | `CURSOR_CONFLICT` / `HEAD_CONFLICT` | 0.1 秒后重试，不计失败，保留上次错误信息 | worker 节点只清空登记 | 不动 | 下次扫描放入 |
-| 处理器运行中发现领域阻塞 | 记为阻塞，5 分钟后重查 | worker 节点写报告 | 写入 `blocked`，带阻塞的 `error_code`、`stage` 和 `request_generation` | 5 分钟后重做阻塞检查，或有更新的请求时提前 |
+| 处理器运行中发现领域阻塞 | 记为阻塞，5 分钟后重查 | worker 节点写报告 | 写入 `blocked`，带阻塞的 `error_code`、`stage` 和 `request_generation` | 5 分钟后重新放入并重做阻塞检查，或有更新的请求时提前 |
 | 提交时发现登记已不属于自己 | 对应"失去任期" | Worker 进程退出，worker 节点只释放本地额度 | 不动；登记也不动 | 由接手的一方处理 |
 | 终止后无法确认进程退出 | 保留额度，作废任期 | **保留登记**和本地额度，继续尝试终止 | 不动 | 登记到期后可被接手 |
 
@@ -605,13 +611,12 @@ COMMIT
 |---|---|---|---|---|
 | 有未到期的登记 | 不存在 | 跳过 | 不动 | 下一轮扫描再看 |
 | `failure` 报告仍在退避时间内 | 内存退避未到期，跳过 | 跳过 | 不动 | 到期后放入 |
-| `blocked` 报告未到重查时间，且没有更新的请求 | 内存阻塞记录未到重查时间，跳过 | 跳过 | 不动 | 到重查时间后重做阻塞检查 |
-| 阻塞检查报告阻塞 | 内存记录，5 分钟后重查 | 相同，记录在生产循环内存 | 不动 | 5 分钟后重查，或有更新的请求时提前 |
-| 阻塞检查出错 | 内存中计一次失败并退避 | 相同，记录在生产循环内存 | 不动 | 按退避重查 |
+| `blocked` 报告未到重查时间，且没有更新的请求 | 内存阻塞记录未到重查时间，跳过 | 跳过 | 不动 | 到重查时间后放入，由 worker 节点重做阻塞检查 |
 
 由此得到三条不变式：
 
-1. 写入 `last_report` 的只有两类：真实失败写 `failure`，运行中发现阻塞写 `blocked`。
+1. 写入 `last_report` 的只有两类：真实失败写 `failure`，启动前的阻塞检查或运行中发现阻塞写 `blocked`。
+   写入者都持有登记。
 2. 清空 `last_report` 的只有一种：成功且有完成确认。
 3. 自己的登记不被清空的只有三种：无法确认进程退出、节点崩溃、释放事务重试后仍然失败。三者都由登记到期
    兜底。
@@ -650,6 +655,30 @@ COMMIT
 失败则保留登记直到到期，这一次失败不计入 `failures`。需要写报告的结局不能退化为只清登记，否则失败的 Scope
 会绕过退避。
 
+### 7.3 阻塞检查与失败收尾回调
+
+两个回调都由持有登记的 worker 节点调用，并且与登记校验在同一个事务中。回调内部先锁定 Source head 等领域
+行，intent 行必须在它们之后锁定（与内容写入的顺序一致），因此事务的顺序固定为先回调、后校验：
+
+```text
+BEGIN                                   # 2 秒超时
+  result = 回调(connection, scope, binding)        # 回调按自己的顺序加锁并写入
+  row = SELECT ... FROM intents WHERE (binding, scope) FOR UPDATE
+  if row.claim_token != worker_id: ROLLBACK        # 回调的写入一并撤销
+  按结果写 last_report、清空登记（见下）
+COMMIT
+```
+
+| 回调 | 时机 | 校验通过后的写入 |
+|---|---|---|
+| `work_block` | 登记提交之后、启动 Worker 进程之前 | 报告阻塞：写 `blocked` 报告并清空登记。未报告阻塞：不写，保留登记，启动 Worker 进程 |
+| `work_failure` | 确认 Worker 进程已退出之后 | 写 `failure` 报告并清空登记（7.2 的失败行） |
+
+- `work_block` 按"Worker 已停止"判断的前提在这里成立：登记属于本次调用，本次调用尚未启动 Worker 进程，更早
+  的执行者的登记已被覆盖，它的提交必然失败。
+- `work_failure` 不在释放登记之后补写。登记被覆盖后它的写入随事务回滚，不会改到接手者新开始的尝试。
+- 事务本身失败时按 7.2 "释放事务重试后仍然失败"处理，保留登记直到到期。
+
 ## 8. 提交校验的改动
 
 ### 8.1 `ScopeInvocation`
@@ -666,11 +695,35 @@ COMMIT
 
 ### 8.2 Topic Memory
 
-7 处 `require_fence` 逐一替换为登记校验，位置不变。其中有的事务先锁定 Source head 再锁定 intent 行，校验必须
-留在原位置，提前会颠倒加锁顺序。
+7 处 `require_fence` 逐一替换为登记校验，位置按加锁顺序确定，不沿用任期校验的位置。现有的任期校验都在
+事务开头（锁定 Lease 行），其后各事务的加锁不同：
 
-额度仓储的构造参数从 `fence` 改为登记标识，写入见 4.5。`processing_status.py` 的
-`_topic_block` 和 `topic_memory_recovery.py` 中与 Lease 行比较的逻辑改为与 intent 行的登记比较。
+| 位置 | 任期校验之后的加锁 | 登记校验的位置 |
+|---|---|---|
+| `topic_memory_scope.py` 的 `_target` | Source head，然后 intent 行 | 原本 `FOR UPDATE` 读 intent 行的位置 |
+| `topic_memory_scope.py` 的 `_generation_failure`、`_process_target`（两处） | 不锁或只锁 Source head | 事务已有的锁之后；末尾的第二次校验删除 |
+| `topic_memory_processing.py` 的发布事务（两处） | Source head、Cursor 等 | 同上；末尾的第二次校验删除 |
+| `topic_memory_budget.py` 的 `_lock` | Source head、Cursor、额度行 | 这些锁之后 |
+
+内容写入和管理员重试都是先锁 Source head 再锁 intent 行。登记校验要锁 intent 行，放在事务开头会变成先
+intent 后 Source head。intent 行锁持有到提交，校验通过后登记不会在提交前改变，因此事务末尾不需要再校验。
+
+额度仓储的构造参数从 `fence` 改为登记标识，写入见 4.5。`processing_status.py` 的 `_topic_block` 和
+`topic_memory_recovery.py` 的 `observe_topic_memory_block` 中与 Lease 行比较的逻辑改为与 intent 行的登记比较：
+
+| 额度行与 intent 行 | 判断 |
+|---|---|
+| `holder_id` 等于 `claim_token`（不论登记是否到期） | 尝试仍在进行，不保存阻塞，状态显示为待处理 |
+| `holder_id` 不等于 `claim_token`，或行上没有登记 | 尝试已终止，可以保存阻塞 |
+
+只比较标识、不比较时间，与 8.1 的提交校验一致：登记到期但尚未被覆盖的执行者仍可以提交，把它记为阻塞会
+出现"已阻塞的尝试随后发布成功"。到期的登记由生产循环重新放入、由接手的节点覆盖，之后旧执行者的提交必然
+失败，这段时间有界。`blocked` 因此始终表示尝试已终止、迟到的结果不能发布，与 RFC 2018 一致。
+
+`observe_topic_memory_block` 读取 intent 行时沿用它已有的顺序：先锁 Source head，再读 intent 行。它原本为了
+读到最新的 Lease 而在最前面锁定 Lease 行，这一步随比较对象的更换删除。
+
+`work_block` 和 `work_failure` 的调用方式见 7.3。
 
 ### 8.3 仍然校验任期的地方
 
@@ -682,7 +735,7 @@ COMMIT
 | `pending_provider.reconcile` | 同上 |
 | 内存队列下任期开始时清空登记（第 9 节） | 失去任期的节点误清登记，打断正在运行的调用 |
 
-请求扫描、阻塞检查和积压计数是只读操作，不校验任期。自动扫描的事务只在到达调度时间等情况下执行（6.1），
+请求扫描和积压计数是只读操作，不校验任期。自动扫描的事务只在到达调度时间等情况下执行（6.1），
 不随每次扫描执行。
 
 ## 9. 内存队列
@@ -1004,7 +1057,7 @@ Scope 完成时 `is_requested` 由 1 变 0，索引中旧的 `(binding, 1, seq)`
 | `runtime/processing_observation.py` | 新增从 intent 行计算调度观察的函数（10.1）；`observe_processing` 用它，再合并 `observe_scope` 的本地值 |
 | `statistics/models.py`、`server/dashboard/labels.json`、`labels.en.json` | 类型不改：`waiting_capacity` 不再产生但保留。文案：全量检索并改写称观察来自"本进程""本地"的文案，不新增键，`waiting_capacity` 的三条保留 |
 | `runtime/processing_execution.py` | `ScopeInvocation` 改为登记校验 |
-| `runtime/topic_memory_scope.py`、`runtime/topic_memory_processing.py`、`persistence/topic_memory_budget.py` | 7 处校验替换；额度行写登记标识 |
+| `runtime/topic_memory_scope.py`、`runtime/topic_memory_processing.py`、`persistence/topic_memory_budget.py` | 7 处校验替换，位置按加锁顺序（8.2）；额度行写登记标识；`work_block` 和 `work_failure` 改由消费循环在登记校验的事务中调用（7.3） |
 | `processing_status.py`、`persistence/topic_memory_recovery.py` | 尝试存活判断改为比较登记；`processing_status.py` 的 `executor` 改用从 intent 行计算的调度观察 |
 | `runtime/config.py`、`runtime/composition.py` | 新配置；按配置构造队列；每个后台节点启动消费循环 |
 | `server/operational_metrics.py` | 新增和调整的指标 |
@@ -1130,7 +1183,7 @@ intents 的计数器只通过 `builtin/persistence/processing_intents.py` 的仓
 | 新增：每个处理器 | 对上面列出的每个处理器：登记有效时能提交；登记被覆盖或清空后，它的每一种业务事务都失败，进度、发布和确认都没有改变 |
 | 新增：结局 | 7.2 每一行的登记、`last_report`、`report_generation` 结果 |
 | 新增：退避 | 失败报告在进程重启和换主后仍生效；冲突不改动报告；抖动在不同节点一致 |
-| 新增：Topic Memory | 额度行与登记比较后，正在运行的尝试不被判为中断；登记到期或被清空后被判为中断；`processing_status.py` 的阻塞展示和 `topic_memory_recovery.py` 的恢复结果与改动前一致 |
+| 新增：Topic Memory | 额度行与登记比较后，正在运行的尝试不被判为中断；登记到期但未被覆盖时仍不被判为中断；登记被覆盖或清空后被判为中断。最后一次额度内的尝试在另一个节点执行时，生产循环的扫描、状态查询和阻塞恢复都不保存阻塞。被接手后旧执行者不能发布，它的 `work_failure` 不修改接手者的额度行。7 处校验所在的事务与内容写入、管理员重试并发时不死锁。`processing_status.py` 的阻塞展示和 `topic_memory_recovery.py` 的恢复结果与改动前一致 |
 | 新增：追踪和日志 | Worker 进程的日志和追踪中仍有 `worker_id`；原先取自 `fence` 的字段有明确去向 |
 
 ### 17.4 生产与消费循环、触发、内存队列（实施步骤 3）
@@ -1144,7 +1197,7 @@ intents 的计数器只通过 `builtin/persistence/processing_intents.py` 的仓
 | 自动扫描事务在所有后端由下次调度时间把关 | 多进程后端的自动处理节奏 |
 | 失去任期的发现时间变长 | 多进程后端换主期间 |
 | 失去任期的节点不取消 Worker 进程 | 内存队列下的换主；依赖"失去任期即取消"的测试 |
-| 阻塞检查从派发前移到放入前 | 仅 Topic Memory（唯一注册 `work_block` 的制品） |
+| 阻塞检查从派发前移到登记之后，由消费循环执行；生产循环不再保存阻塞记录 | 仅 Topic Memory（唯一注册 `work_block` 的制品） |
 | 调用准入过滤移到登记事务 | 注册了 `invocation_scope_filter` 的制品（`server/plugins.py`） |
 
 | 覆盖 | 内容 |
@@ -1152,7 +1205,7 @@ intents 的计数器只通过 `builtin/persistence/processing_intents.py` 的仓
 | 回归 | `tests/builtin/runtime/test_processing_scheduler.py`、`test_artifact_processing.py`、`test_processing_composition.py`、`test_processing_scan_rollback.py`、`test_profile_automatic_admission.py`、`test_processing_observations.py`；`tests/e2e/artifact_supervisor_real.py` 支撑的真实 Supervisor 测试；`tests/e2e/test_topic_memory_privacy.py` |
 | 新增：触发 | 两类后端上：本进程的显式请求立即触发；没有通知时到期的重试在一个扫描间隔内放入；空闲且未到调度时间时不执行写事务；到调度时间后自动扫描在一个扫描间隔内开始 |
 | 新增：内存队列换主 | 9.1 和 9.2 的每种情况：新任期清空；同一进程连任不清空；进程重启后清空；旧节点排空本地队列；两种 Worker 进程的结果 |
-| 新增：阻塞与准入 | 被阻塞的 Scope 不进入队列；更新的请求使它提前重查；准入过滤拒绝的 Scope 不被登记 |
+| 新增：阻塞与准入 | 带 `blocked` 报告且未到重查时间的 Scope 不进入队列；到重查时间后被放入，仍被阻塞时重写报告且不启动 Worker 进程；更新的请求使它提前放入；7.2 中启动前的四种情况；准入过滤拒绝的 Scope 不被登记 |
 
 ### 17.5 队列实现（实施步骤 4、6）
 
