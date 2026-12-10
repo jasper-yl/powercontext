@@ -549,9 +549,8 @@ of both APIs stay the same:
 - The reason `waiting_capacity` is no longer produced. Capacity belongs to the artifact type, not to one Scope; to
   see whether processing is falling behind, read the queue length and each node's Worker usage. A queued Scope always
   returns `waiting_dispatch`.
-- A Scope with unprocessed content and no request returns the state `dirty` and the reason `waiting_schedule` when
-  its artifact type has a periodic scan configured, meaning it waits for the next automatic scan; the existing
-  implementation returns the reason `idle` for it. A Scope without content still returns `idle`.
+- For a Scope with unprocessed content and no request, `executor.state` in the status API changes from `idle` to
+  `dirty`; its reason stays `idle`.
 
 Deployment-wide counts are emitted by the master node only and are not counted once per replica. New fields follow
 the existing observability conventions, and execution identities do not enter metric labels.

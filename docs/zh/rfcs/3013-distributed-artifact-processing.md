@@ -468,8 +468,7 @@ Dashboard 不展示部署级的数量，它们只通过 `/metrics` 输出。Dash
 
 - 原因 `waiting_capacity` 不再产生。容量是制品级的信息，不属于单个 Scope；要判断是否处理不过来，看队列长度
   和各节点的 Worker 占用。排队中的 Scope 一律返回 `waiting_dispatch`。
-- 有未处理内容、尚无请求的 Scope，在制品配置了定时扫描时返回状态 `dirty` 和原因 `waiting_schedule`，表示它
-  在等待下一次自动扫描；现有实现对它返回原因 `idle`。没有内容的 Scope 仍返回 `idle`。
+- 有未处理内容、尚无请求的 Scope，状态接口中 `executor.state` 由 `idle` 变为 `dirty`，原因仍是 `idle`。
 
 部署级的数量只有 master 节点输出，不会按副本重复计数。新增字段遵守现有可观测性约定，执行身份不进入指标
 标签。
