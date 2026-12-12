@@ -313,7 +313,8 @@ CREATE TABLE pc_artifact_processing_queue (
 - 迁移总是创建这张表，不论配置选择哪种队列，使所有部署的结构一致。
 - `TABLE_MODE` 是 OceanBase 的表属性，取值 `NORMAL`（默认）、`QUEUING`、`MODERATE`、`SUPER`、`EXTREME`。它只
   控制一件事：表上累计多少更新和删除后触发自动合并。档位越高触发越早。
-- 数据库拒绝这个属性时，迁移退回不带该属性的建表语句。该属性只影响快慢。
+- 该属性只影响快慢，不属于表结构：迁移框架解析它但不把它计入结构比对，运维之后用 `ALTER TABLE` 改成别的档位不会
+  被判为结构不一致。下表列出的引擎都接受这个属性，迁移不提供不带该属性的退回路径。
 
 `TABLE_MODE = 'EXTREME'` 的实际执行结果：
 
@@ -390,10 +391,12 @@ SELECT scope_id, report_generation, put_at FROM pc_artifact_processing_queue
 
 -- 对读到的每一行，直到取够 limit：
 DELETE FROM pc_artifact_processing_queue
- WHERE binding_name = :binding AND scope_id = :scope;   -- 影响 1 行的一方取得该消息
+ WHERE binding_name = :binding AND scope_id = :scope
+   AND report_generation = :generation AND put_at = :put_at;   -- 影响 1 行的一方取得该消息
 ```
 
-多个节点会读到同一批队首行，删除成功的一方取得消息。为减少落空，读取数量取 `limit` 的 2 倍。每条语句独立
+多个节点会读到同一批队首行，删除成功的一方取得消息。删除条件带上读到的版本和放入时间：读取之后被别的节点取走
+又重新放入的是另一条消息，不会被这次删除带走。同一次 `put` 的消息放入时间相同，按 `scope_id` 排序。为减少落空，读取数量取 `limit` 的 2 倍。每条语句独立
 提交，不持有跨行的锁。
 
 生产循环 `put` 之后唤醒本进程的消费循环，不论使用哪个实现类；其他节点的消费循环按取出间隔取出。
@@ -918,8 +921,8 @@ Dashboard 的提取诊断（`runtime/extraction_diagnostics.py`）读取本进�
 | `oldest_observed_pending_*` | 内存中的首次观察时间 | master 节点 |
 | `discovery_seconds`, `degraded`, `leader`, `supervisor_role` | 生产循环 | 每个节点报告自己是否为 master 节点；发现耗时只有 master 节点有值 |
 
-新增：`dirty_scopes`（`is_dirty` 索引上的计数）、`claimed_observed`（扫描中看到的未到期登记数）、
-`pending_count_truncated`。
+不新增键。多进程执行时部署级的并发数由各节点的 `used_workers` 相加得到，排队等待时间见派发日志的
+`queue_wait_ms`。
 
 "观察值"指生产循环在最近一轮扫描中读到的行里统计出的数量。队列已满而没有扫描时，它不更新；待处理数量
 超过一轮扫描读到的范围时，它小于真实值。
@@ -1092,7 +1095,7 @@ Scope 完成时 `is_requested` 由 1 变 0，索引中旧的 `(binding, 1, seq)`
 | `persistence/migrations/` | 新迁移：加列、建索引、回填、建队列表（带退回） |
 | `persistence/processing_intents.py` | 标记列维护；`scan` 改查询并返回新列；`pending_observation` 改查询；新增登记、释放、写报告、清空登记的方法；`acknowledge` 清空登记和报告并推进版本 |
 | `runtime/processing_queue.py`（新） | 抽象类和内存实现 |
-| `persistence/processing_queue.py`（新） | 数据库表实现 |
+| `runtime/processing_database_queue.py`（新） | 数据库表实现。放在 `runtime` 下：抽象类在 `runtime`，而 `runtime` 包的初始化会导入 `persistence`，反向放置会形成循环导入 |
 | `runtime/processing_queue_redis.py`（新） | Redis 实现，可选依赖 |
 | `runtime/artifact_processing.py` | 拆分生产循环与消费循环；删除内存就绪队列和退避时间；失去任期时不再取消 Worker，内存队列下排空本地队列并记住上一个任期；`family_status` 改来源；`observe_scope` 只保留本节点内存中的 `running_seconds` 和 `pending_since` |
 | `persistence/supervision.py` | `try_acquire` 和 `start_single_process_term` 一并返回取得之前 Lease 行的持有者和代次，供内存队列判断是否连任（9.1） |
