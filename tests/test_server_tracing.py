@@ -199,7 +199,6 @@ def test_inference_spans_sanitize_provider_exception_content() -> None:
 
 def test_worker_execution_span_preserves_inference_failure_category(monkeypatch) -> None:
     from powercontext.builtin.inference import InvalidInferenceOutputError
-    from powercontext.builtin.persistence.supervision import ArtifactProcessingFence
     from powercontext.builtin.runtime.processing_contracts import ArtifactProcessingWorkAssignment
     from powercontext.server.worker_tracing import WorkerTracing
 
@@ -220,9 +219,6 @@ def test_worker_execution_span_preserves_inference_failure_category(monkeypatch)
         scope_id="invalid-output",
         artifact_family="memory",
         claimed_request_generation=1,
-        fence=ArtifactProcessingFence(
-            supervisor_group="global", holder_id="owner", supervisor_generation=1, lease_mode="single-process"
-        ),
         worker_id="worker-attempt",
     )
     with pytest.raises(InvalidInferenceOutputError):

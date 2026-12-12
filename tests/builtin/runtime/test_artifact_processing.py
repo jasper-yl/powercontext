@@ -31,10 +31,13 @@ from unittest.mock import Mock
 import pytest
 
 from powercontext.builtin.persistence.database import AsyncDatabase
-from powercontext.builtin.persistence.errors import ArtifactProcessingLeadershipLostError
+from powercontext.builtin.persistence.errors import (
+    ArtifactProcessingClaimLostError,
+    ArtifactProcessingLeadershipLostError,
+)
 from powercontext.builtin.persistence.processing_intents import ArtifactProcessingIntentRepository
 from powercontext.builtin.persistence.sqlite import SQLiteConfig, SQLiteProfile
-from powercontext.builtin.persistence.supervision import ArtifactProcessingFence, ArtifactProcessingLeaseRepository
+from powercontext.builtin.persistence.supervision import ArtifactProcessingLeaseRepository
 from powercontext.builtin.persistence.tables import SHARED_TABLES
 from powercontext.builtin.runtime import artifact_processing as artifact_processing_module
 from powercontext.builtin.runtime.artifact_processing import (
@@ -243,12 +246,6 @@ def test_spawn_launcher_runs_a_real_child_process(entrypoint, expected) -> None:
             scope_id="scope-a",
             artifact_family="topic-memory",
             claimed_request_generation=1,
-            fence=ArtifactProcessingFence(
-                supervisor_group="global",
-                holder_id="holder-a",
-                supervisor_generation=1,
-                lease_mode="single-process",
-            ),
             worker_id="00000000-0000-4000-8000-000000000001",
         )
         handle = await SpawnArtifactProcessingWorkerLauncher(entrypoint).start(assignment)
@@ -414,12 +411,6 @@ def test_stop_worker_before_result_endpoint_is_restored(tmp_path) -> None:
             scope_id="scope-a",
             artifact_family="topic-memory",
             claimed_request_generation=1,
-            fence=ArtifactProcessingFence(
-                supervisor_group="global",
-                holder_id="holder-a",
-                supervisor_generation=1,
-                lease_mode="single-process",
-            ),
             worker_id="00000000-0000-4000-8000-000000000001",
         )
         ready = tmp_path / "unpickle-paused"
@@ -505,12 +496,6 @@ def test_cancelled_wait_keeps_reaping_owned_until_exit_status_is_published(
             scope_id=str(ready),
             artifact_family="topic-memory",
             claimed_request_generation=1,
-            fence=ArtifactProcessingFence(
-                supervisor_group="global",
-                holder_id="holder-a",
-                supervisor_generation=1,
-                lease_mode="single-process",
-            ),
             worker_id="00000000-0000-4000-8000-000000000001",
         )
         handle = await SpawnArtifactProcessingWorkerLauncher(_ignore_sigterm).start(assignment)
@@ -562,7 +547,7 @@ def test_cancelled_wait_keeps_reaping_owned_until_exit_status_is_published(
     asyncio.run(scenario())
 
 
-def test_supervisor_close_kills_spawned_worker_and_stales_its_fence(tmp_path) -> None:
+def test_supervisor_close_kills_spawned_worker_and_releases_its_claim(tmp_path) -> None:
     async def scenario() -> None:
         ready = tmp_path / "worker-ready"
         config = SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'spawn-close.db'}")
@@ -586,29 +571,22 @@ def test_supervisor_close_kills_spawned_worker_and_stales_its_fence(tmp_path) ->
                 return ready.exists()
 
             await _wait_until(child_is_ready, timeout_seconds=SPAWN_STARTUP_TIMEOUT_SECONDS)
-            old_fence = launcher.assignment.fence if launcher.assignment is not None else None
+            assignment = launcher.assignment
             child_pid = launcher.process_pid
-            assert old_fence is not None
+            assert assignment is not None
             assert child_pid is not None
 
             await asyncio.wait_for(supervisor.close(), timeout=SPAWN_TEST_TIMEOUT_SECONDS)
             _assert_child_exited(child_pid)
 
-            async with ArtifactProcessingSupervisor(
-                database=profile.database,
-                bindings=(),
-                lease_mode="single-process",
-                holder_id="holder-b",
-            ) as successor:
-                assert successor.fence is not None
-                assert successor.fence.supervisor_generation > old_fence.supervisor_generation
-                async with profile.database.transaction() as connection:
-                    stale_fence_rejected = False
-                    try:
-                        await ArtifactProcessingLeaseRepository().require_fence(connection, old_fence)
-                    except ArtifactProcessingLeadershipLostError:
-                        stale_fence_rejected = True
-                    assert stale_fence_rejected
+            # Closing ends the claim, so another node can take the Scope at once and the
+            # terminated invocation can no longer commit.
+            intents = ArtifactProcessingIntentRepository()
+            async with profile.database.transaction() as connection:
+                row = await intents.schedule(connection, assignment.scope_id, BINDING)
+                assert row is not None and row.claim_token is None and row.report is None
+                with pytest.raises(ArtifactProcessingClaimLostError):
+                    await intents.require_claim(connection, assignment.scope_id, BINDING, assignment.worker_id)
 
     asyncio.run(scenario())
 
@@ -849,12 +827,6 @@ def test_spawn_launcher_reaps_child_when_popen_raises_before_publication(tmp_pat
             scope_id=str(ready),
             artifact_family="topic-memory",
             claimed_request_generation=1,
-            fence=ArtifactProcessingFence(
-                supervisor_group="global",
-                holder_id="holder-a",
-                supervisor_generation=1,
-                lease_mode="single-process",
-            ),
             worker_id="00000000-0000-4000-8000-000000000001",
         )
         start_task = asyncio.create_task(SpawnArtifactProcessingWorkerLauncher(_ignore_sigterm).start(assignment))
@@ -899,12 +871,6 @@ def test_cancelled_spawn_start_reaps_the_published_child_before_returning(tmp_pa
             scope_id=str(ready),
             artifact_family="topic-memory",
             claimed_request_generation=1,
-            fence=ArtifactProcessingFence(
-                supervisor_group="global",
-                holder_id="holder-a",
-                supervisor_generation=1,
-                lease_mode="single-process",
-            ),
             worker_id="00000000-0000-4000-8000-000000000001",
         )
         start_task = asyncio.create_task(SpawnArtifactProcessingWorkerLauncher(_ignore_sigterm).start(assignment))
@@ -959,12 +925,6 @@ def test_spawn_launcher_reaps_child_when_initializer_cleanup_fails_before_handof
             scope_id=str(ready),
             artifact_family="topic-memory",
             claimed_request_generation=1,
-            fence=ArtifactProcessingFence(
-                supervisor_group="global",
-                holder_id="holder-a",
-                supervisor_generation=1,
-                lease_mode="single-process",
-            ),
             worker_id="00000000-0000-4000-8000-000000000001",
         )
         initializer = _FailingInitializerCleanup(ready)

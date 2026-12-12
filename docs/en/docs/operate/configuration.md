@@ -526,6 +526,13 @@ SQLite and embedded seekdb support only the single-process `all` role. Automatic
 explicit flush work remains recoverable regardless of that interval. Topic workers need file-backed SQLite: configuring
 a generation model with an in-memory SQLite database is rejected before processing is advertised. Use a persistent
 `POWERCONTEXT_SERVER_DATABASE_URL`, such as `sqlite+aiosqlite:////srv/powercontext/runtime.db`.
+
+A Scope whose processing fails is retried after a backoff that starts at 30 seconds, doubles with each consecutive
+failure, and stops growing at 30 minutes. A Scope that a domain check reports as blocked is checked again every
+5 minutes, or at once when a newer request arrives. The failure count and time are stored with the Scope's processing
+intent, so a restart or a change of Leader continues the backoff instead of retrying at once. The Leader scans for
+pending Scopes every second, also when nothing is pending; an idle scan only reads.
+
 Memory, Topic Memory, Experience, and Profile all use the Supervisor. OceanBase permits their schedules in split roles.
 SQLite and embedded seekdb retain one `all` host. Every Family has its own quota and timeout in both modes; spare quota
 is not shared. Disabling automatic admission preserves already accepted requests. The API and background instances must

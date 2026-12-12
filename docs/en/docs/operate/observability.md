@@ -74,7 +74,7 @@ including code stages. Code-specific diagnostic fields are included only for `co
 | `event`, `operation`, `unit`, `outcome` | Event name, declared application operation or stage, work unit, and result |
 | `request_id`, `trace_id`, `span_id` | Bound ingress request and current trace context, when available |
 | `receipt_id` | Opaque UUID for one successfully built, opt-in PreparedContext Receipt; join its event to the bound `request_id` without logging query or evidence text |
-| `worker_id`, `family`, `binding`, `request_generation`, `supervisor_group`, `supervisor_generation` | One worker attempt and its accepted work/fence; correlate child output with supervisor diagnostics |
+| `worker_id`, `family`, `binding`, `request_generation`, `supervisor_group` | One worker attempt and its accepted work; correlate child output with supervisor diagnostics. `worker_id` is also the claim that the attempt holds on the Scope's processing intent |
 | `duration_ms`, `error_code`, `error_category` | Duration in milliseconds, diagnostic code, and bounded operational error classification |
 | `read_started_monotonic`, `read_finished_monotonic` | Start and end of the awaited Dashboard processing read, in monotonic seconds on the emitting process's clock; correlate with pauses in the same clock domain, not calendar time or another host |
 | `stage`, `processing_stage`, `failure_reason`, `input_item_count`, `estimated_input_tokens`, `token_estimator_id`, `effective_budget`, `provider_request_id`, `finish_reason`, `failure_location`, `cause_exception_type` | Processing failure stage/reason and safe accounting fields; `stage` names the emitting boundary or domain location (Worker/supervisor stage, domain block name, or `worker` fallback), `processing_stage` the bounded domain stage. See [Processing failure diagnostics](../../development/processing-failures.md) |
@@ -134,8 +134,14 @@ Worker control results can also be `cursor_conflict`,
 return does not by itself prove business completion. Forced process termination can prevent a child terminal event;
 the supervisor records interruption or failure instead.
 
-The supervisor emits `artifact_processing.queued` on local queue admission, `artifact_processing.dispatched`
-when it starts an attempt, and `artifact_processing.attempt.completed` when it finalizes that attempt.
+The supervisor emits `artifact_processing.queued` when it puts a Scope into the processing queue,
+`artifact_processing.dispatched` when it has claimed the Scope and starts an attempt, and
+`artifact_processing.attempt.completed` when it finalizes that attempt.
+The outcome `leadership_lost` means that the attempt no longer held its claim on the Scope when it tried to commit:
+another attempt owns the Scope, and this one changed nothing.
+If the failure report that ends a claim cannot be written, the supervisor emits
+`artifact_processing.claim_release_failed` at `WARNING`. The claim then stays until it expires, and the Scope is not
+tried again before that.
 An attempt that ends in a control conflict finalizes with outcome `conflict`; its `error_code` is `cursor_conflict` or
 `head_conflict`.
 `queue_wait_ms` uses a monotonic clock and excludes earlier policy waits and retry backoff before queue admission.

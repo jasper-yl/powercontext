@@ -32,7 +32,6 @@ from powercontext.builtin.persistence.processing_migration import (
     bootstrap_processing_schema,
 )
 from powercontext.builtin.persistence.sqlite import SQLiteConfig, SQLiteProfile
-from powercontext.builtin.persistence.supervision import ArtifactProcessingFence
 from powercontext.builtin.persistence.tables import (
     ARTIFACT_PROCESSING_PENDING_TABLE,
     ARTIFACT_PROCESSING_SCHEMA_TABLE,
@@ -95,9 +94,6 @@ def _assignment(family: str) -> ArtifactProcessingWorkAssignment:
         scope_id="project",
         artifact_family=family,
         claimed_request_generation=1,
-        fence=ArtifactProcessingFence(
-            supervisor_group="global", holder_id="stopped-parent", supervisor_generation=1, lease_mode="single-process"
-        ),
         worker_id="composition-worker",
     )
 

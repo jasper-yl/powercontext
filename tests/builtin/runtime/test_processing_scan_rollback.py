@@ -99,8 +99,9 @@ def test_automatic_page_rollback_retains_frontier_and_resumes_same_scan(tmp_path
                     return await states.load(connection, "memory-binding")
 
             async def page_and_dispatch():
-                await supervisor._discover_automatic(state)
-                await supervisor._dispatch(state)
+                # One produce pass advances the automatic scan by a page and puts what it admitted.
+                await supervisor._produce(state)
+                await supervisor._consume(state)
                 await asyncio.gather(*(running.task for running in state.running.values()))
                 await supervisor._reap(state)
 
@@ -111,8 +112,6 @@ def test_automatic_page_rollback_retains_frontier_and_resumes_same_scan(tmp_path
                     state.scan_in_progress,
                     state.next_schedule_at,
                     state.next_discovery_at,
-                    tuple(state.ready),
-                    frozenset(state.queued),
                 )
 
             try:

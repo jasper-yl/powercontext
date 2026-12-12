@@ -208,15 +208,25 @@ def _scopes(connection: Connection) -> None:
     finish(ensure_scope_search_schema(pinned(connection)))
 
 
-_PROCESSING_MARKERS = ("is_requested", "is_dirty")
+# Columns of the latest revision that the converter's current code expects on the intents table:
+# name -> (SQLite definition, native definition). Native DDL is verified against the definition the
+# server reports back, so the native form is spelled exactly as it is reported.
+_LATEST_INTENT_COLUMNS = {
+    "is_requested": ("BOOLEAN NOT NULL DEFAULT 0", "TINYINT(1) NOT NULL DEFAULT '0'"),
+    "is_dirty": ("BOOLEAN NOT NULL DEFAULT 0", "TINYINT(1) NOT NULL DEFAULT '0'"),
+    "claim_token": ("VARCHAR(36)", "VARCHAR(36) NULL"),
+    "claim_expires_at": ("DATETIME", "DATETIME(6) NULL"),
+    "last_report": ("BLOB", "MEDIUMBLOB NULL"),
+    "report_generation": ("BIGINT NOT NULL DEFAULT 0", "BIGINT NOT NULL DEFAULT '0'"),
+}
 
 
 def _drop_processing_markers(connection: Connection) -> None:
     # This conversion only runs on a source schema, before the revision that owns these columns.
     present = {c["name"] for c in inspect(connection).get_columns("pc_artifact_processing_intents")}
-    for marker in _PROCESSING_MARKERS:
-        if marker in present:
-            connection.exec_driver_sql(f"ALTER TABLE pc_artifact_processing_intents DROP COLUMN {marker}")
+    for name in _LATEST_INTENT_COLUMNS:
+        if name in present:
+            connection.exec_driver_sql(f"ALTER TABLE pc_artifact_processing_intents DROP COLUMN {name}")
 
 
 def _processing(  # noqa: C901 -- Recover the temporary column before completing the domain conversion.
@@ -265,17 +275,15 @@ def _processing(  # noqa: C901 -- Recover the temporary column before completing
             connection.exec_driver_sql(
                 "ALTER TABLE pc_artifact_processing_intents ADD COLUMN consecutive_dream_attempts INTEGER NOT NULL DEFAULT 0"
             )
-        # The converter also writes the intent markers that only the latest revision introduces.
-        # That revision recomputes them from the counters, so they are always dropped again here.
+        # The converter also expects the intent columns that only the latest revision introduces.
+        # That revision recomputes the markers from the counters and starts the others empty, so they
+        # are always dropped again here.
         present = {c["name"] for c in inspect(connection).get_columns("pc_artifact_processing_intents")}
-        # Native DDL is verified against the definition the server reports back.
-        definition = (
-            "TINYINT(1) NOT NULL DEFAULT '0'" if connection.dialect.name == "mysql" else "BOOLEAN NOT NULL DEFAULT 0"
-        )
-        for marker in _PROCESSING_MARKERS:
-            if marker not in present:
+        native = connection.dialect.name == "mysql"
+        for name, definitions in _LATEST_INTENT_COLUMNS.items():
+            if name not in present:
                 connection.exec_driver_sql(
-                    f"ALTER TABLE pc_artifact_processing_intents ADD COLUMN {marker} {definition}"
+                    f"ALTER TABLE pc_artifact_processing_intents ADD COLUMN {name} {definitions[native]}"
                 )
         while True:
             progress = finish(

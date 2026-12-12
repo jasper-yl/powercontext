@@ -623,7 +623,18 @@ def test_historical_memory_upgrades_and_resumes_native_ddl(backend, monkeypatch,
     assert not _apply(_full_server_runner(backend), policy="manual").changed
 
 
-@pytest.mark.parametrize("column", ["consecutive_dream_attempts", "is_requested", "is_dirty"])
+@pytest.mark.parametrize(
+    "column",
+    [
+        "consecutive_dream_attempts",
+        "is_requested",
+        "is_dirty",
+        "claim_token",
+        "claim_expires_at",
+        "last_report",
+        "report_generation",
+    ],
+)
 @pytest.mark.parametrize("point", ["before_add", "after_add", "before_drop", "after_drop"])
 def test_historical_processing_counter_recovers_every_ddl_boundary(backend, point, column):
     _load_historical_memory(backend)

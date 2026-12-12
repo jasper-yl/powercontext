@@ -63,7 +63,7 @@ JSON 与 console 日志共用相同的字段白名单，未登记的 extras 不�
 | `event`、`operation`、`unit`、`outcome` | 事件名、应用操作或阶段、工作单元与执行结果 |
 | `request_id`、`trace_id`、`span_id` | 已绑定的入站请求与当前 Trace 上下文；无上下文时省略 |
 | `receipt_id` | 单次可选 PreparedContext Receipt 的不透明 UUID，通过 `request_id` 关联 |
-| `worker_id`、`family`、`binding`、`request_generation`、`supervisor_group`、`supervisor_generation` | 单次 Worker attempt 及其工作与 fence，用于关联子进程与 Supervisor 日志 |
+| `worker_id`、`family`、`binding`、`request_generation`、`supervisor_group` | 单次 Worker attempt 及其工作，用于关联子进程与 Supervisor 日志。`worker_id` 同时是该 attempt 在 Scope 的处理 intent 上持有的登记 |
 | `duration_ms`、`error_code`、`error_category` | 毫秒耗时、诊断码与有限取值的错误分类 |
 | `read_started_monotonic`、`read_finished_monotonic` | Dashboard 处理状态读取 await 的起止时间（日志进程时钟的单调秒），用于对应同一时钟域暂停，不可当作日历时间或跨主机直接比较 |
 | `stage`、`processing_stage`、`failure_reason`、`input_item_count`、`estimated_input_tokens`、`token_estimator_id`、`effective_budget`、`provider_request_id`、`finish_reason`、`failure_location`、`cause_exception_type` | 处理失败阶段、原因与安全计数字段，详见[处理失败诊断](../../development/processing-failures.md) |
@@ -86,7 +86,7 @@ JSON 与 console 日志共用相同的字段白名单，未登记的 extras 不�
 
 - **通用 Outcome**：常用值为 `success`、`failure`、`cancelled`、`noop` 与 `blocked`（准入阻塞）。Worker 控制结果还包括 `cursor_conflict`、`head_conflict`、`leadership_lost`。
 - **有限 Error Category**：不适用时省略，取值为 `authentication`、`authorization`、`configuration`、`rate_limit`、`dependency`、`timeout`、`not_found`、`conflict`、`invalid_request`、`internal`、`cancelled`、`blocked`。Server Span 在 `powercontext.error.category` 中使用同一词表；`blocked` 与 `cancelled` 不标记为错误 Span 状态。
-- **Supervisor 生命周期事件**：入队输出 `artifact_processing.queued`，派发输出 `artifact_processing.dispatched`，结束输出 `artifact_processing.attempt.completed`（控制冲突时 `outcome=conflict`）；子进程返回输出 `artifact_processing.worker.returned`，Supervisor 校验持久化确认后输出 `artifact_processing.worker.acknowledged`（业务完成以此为准）。持久阻塞以 `WARNING` 输出 `artifact_processing.worker.blocked`（含 `source_after` 与已知 `source_through`）；子进程取消时 Supervisor 以 `INFO` 输出 `artifact_processing.failed`（`error_code=worker_cancelled`）。
+- **Supervisor 生命周期事件**：把 Scope 放入处理队列时输出 `artifact_processing.queued`，登记该 Scope 并启动 attempt 时输出 `artifact_processing.dispatched`，结束输出 `artifact_processing.attempt.completed`（控制冲突时 `outcome=conflict`）；`outcome=leadership_lost` 表示 attempt 提交时已不再持有该 Scope 的登记，Scope 属于另一次 attempt，本次没有改动任何内容；结束登记的失败报告写不进去时以 `WARNING` 输出 `artifact_processing.claim_release_failed`，登记保留到到期，在此之前不重试该 Scope；子进程返回输出 `artifact_processing.worker.returned`，Supervisor 校验持久化确认后输出 `artifact_processing.worker.acknowledged`（业务完成以此为准）。持久阻塞以 `WARNING` 输出 `artifact_processing.worker.blocked`（含 `source_after` 与已知 `source_through`）；子进程取消时 Supervisor 以 `INFO` 输出 `artifact_processing.failed`（`error_code=worker_cancelled`）。
 
 #### 领域专用事件
 

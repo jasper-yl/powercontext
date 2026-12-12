@@ -15,18 +15,19 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import event, insert, select
+from sqlalchemy import event, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from powercontext.builtin.persistence.errors import (
+    ArtifactProcessingClaimLostError,
     ArtifactProcessingLeadershipLostError,
     InvalidRepositoryArgumentError,
 )
-from powercontext.builtin.persistence.processing_intents import ArtifactProcessingIntentRepository
+from powercontext.builtin.persistence.processing_intents import ArtifactProcessingIntentRepository, ProcessingReport
 from powercontext.builtin.persistence.sources import SOURCE_PROCESSING_BINDINGS, SourceRepository
 from powercontext.builtin.persistence.sqlite import SQLiteConfig, SQLiteProfile
 from powercontext.builtin.persistence.supervision import (
@@ -344,5 +345,143 @@ def test_runtime_requires_explicit_counter_migration_without_changing_pending_wo
             assert connection.execute(
                 "SELECT requested_generation FROM pc_artifact_processing_intents WHERE scope_id='upgrade'"
             ).fetchone() == (1,)
+
+    asyncio.run(scenario())
+
+
+def _failure(failures: int, generation: int, worker_id: str) -> ProcessingReport:
+    return ProcessingReport(
+        category="failure",
+        failures=failures,
+        failed_at=datetime(2026, 1, 1, 12, tzinfo=UTC).replace(tzinfo=None),
+        request_generation=generation,
+        error_code="worker_timeout",
+        stage="worker",
+        worker_id=worker_id,
+    )
+
+
+def test_only_the_claim_holder_commits_and_a_report_survives_until_success() -> None:
+    async def scenario() -> None:
+        intents = ArtifactProcessingIntentRepository()
+        expires = datetime(2026, 1, 1, 13, tzinfo=UTC).replace(tzinfo=None)
+        async with (
+            SQLiteProfile.open(SQLiteConfig(), tables=SHARED_TABLES) as profile,
+            profile.database.transaction() as connection,
+        ):
+            requested = await intents.request(connection, "a", BINDING)
+            initial = await intents.schedule(connection, "a", BINDING, for_update=True)
+            assert initial is not None
+            assert (initial.claim_token, initial.claim_expires_at, initial.report, initial.report_generation) == (
+                None,
+                None,
+                None,
+                0,
+            )
+
+            await intents.claim(connection, "a", BINDING, "first", expires)
+            assert (await intents.require_claim(connection, "a", BINDING, "first")) == requested
+            with pytest.raises(ArtifactProcessingClaimLostError):
+                await intents.require_claim(connection, "a", BINDING, "other")
+
+            # A failed attempt ends its claim and leaves a report under a new generation.
+            await intents.release(connection, "a", BINDING, "first", report=_failure(1, 1, "first"))
+            failed = await intents.schedule(connection, "a", BINDING)
+            assert failed is not None
+            assert (failed.claim_token, failed.claim_expires_at, failed.report_generation) == (None, None, 1)
+            assert failed.report == _failure(1, 1, "first")
+            with pytest.raises(ArtifactProcessingClaimLostError):
+                await intents.require_claim(connection, "a", BINDING, "first")
+
+            # A successor's claim replaces the token. The earlier holder can neither commit nor report,
+            # and claiming or releasing without a report leaves the stored report alone.
+            replaced, holder = "second", "fourth"
+            await intents.claim(connection, "a", BINDING, replaced, expires)
+            await intents.claim(connection, "a", BINDING, "third", expires + timedelta(minutes=1))
+            for late in (
+                intents.release(connection, "a", BINDING, replaced, report=_failure(2, 1, replaced)),
+                intents.acknowledge(connection, "a", BINDING, 1, claim_token=replaced),
+            ):
+                with pytest.raises(ArtifactProcessingClaimLostError):
+                    await late
+            await intents.release(connection, "a", BINDING, "third")
+            released = await intents.schedule(connection, "a", BINDING)
+            assert released is not None
+            assert (released.claim_token, released.report, released.report_generation) == (
+                None,
+                _failure(1, 1, "first"),
+                1,
+            )
+
+            # Success by the holder ends the claim and the report in the statement that acknowledges.
+            await intents.claim(connection, "a", BINDING, holder, expires)
+            acknowledged = await intents.acknowledge(connection, "a", BINDING, 1, claim_token=holder)
+            assert acknowledged.handled_generation == 1
+            done = await intents.schedule(connection, "a", BINDING)
+            assert done is not None
+            assert (done.claim_token, done.claim_expires_at, done.report, done.report_generation) == (
+                None,
+                None,
+                None,
+                2,
+            )
+
+    asyncio.run(scenario())
+
+
+def test_schedule_scan_pages_unhandled_requests_and_a_new_term_can_drop_every_claim() -> None:
+    async def scenario() -> None:
+        intents = ArtifactProcessingIntentRepository()
+        expires = datetime(2026, 1, 1, 13, tzinfo=UTC).replace(tzinfo=None)
+        async with (
+            SQLiteProfile.open(SQLiteConfig(), tables=SHARED_TABLES) as profile,
+            profile.database.transaction() as connection,
+        ):
+            for scope in ("a", "b", "c"):
+                await intents.request(connection, scope, BINDING)
+            await intents.request(connection, "a", "other-binding")
+            await intents.mark_dirty_many(connection, "dirty-only", (BINDING,))
+            await intents.acknowledge(connection, "b", BINDING, 1)
+            await intents.claim(connection, "a", BINDING, "one", expires)
+            await intents.claim(connection, "a", "other-binding", "two", expires)
+
+            first = await intents.scan_schedule(connection, BINDING, limit=1)
+            assert [(row.scope_id, row.claim_token, row.claim_expires_at) for row in first] == [("a", "one", expires)]
+            rest = await intents.scan_schedule(connection, BINDING, after_sequence=first[0].pending_sequence)
+            assert [(row.scope_id, row.claim_token) for row in rest] == [("c", None)]
+
+            assert await intents.clear_claims(connection, BINDING) == 1
+            assert [row.claim_token for row in await intents.scan_schedule(connection, BINDING)] == [None, None]
+            other = await intents.schedule(connection, "a", "other-binding")
+            assert other is not None
+            assert [other.claim_token] == ["two"]
+
+    asyncio.run(scenario())
+
+
+def test_a_report_of_an_unknown_version_reads_as_no_report_and_does_not_stop_the_scan() -> None:
+    async def scenario() -> None:
+        intents = ArtifactProcessingIntentRepository()
+        table = ARTIFACT_PROCESSING_INTENTS_TABLE
+        expires = datetime(2026, 1, 1, 13, tzinfo=UTC).replace(tzinfo=None)
+        async with (
+            SQLiteProfile.open(SQLiteConfig(), tables=SHARED_TABLES) as profile,
+            profile.database.transaction() as connection,
+        ):
+            for scope in ("newer", "current"):
+                await intents.request(connection, scope, BINDING)
+                await intents.claim(connection, scope, BINDING, "worker", expires)
+                await intents.release(connection, scope, BINDING, "worker", report=_failure(1, 1, "worker"))
+            # As a node of a later release would store it.
+            await connection.execute(
+                update(table)
+                .where(table.c.scope_id == "newer", table.c.binding_name == BINDING)
+                .values(last_report=b'{"version":2,"category":"failure","detail":{"attempts":1}}')
+            )
+
+            rows = await intents.scan_schedule(connection, BINDING)
+            assert [(row.scope_id, row.report is None) for row in rows] == [("newer", True), ("current", False)]
+            newer = await intents.schedule(connection, "newer", BINDING)
+            assert newer is not None and newer.report is None and newer.report_generation == 1
 
     asyncio.run(scenario())

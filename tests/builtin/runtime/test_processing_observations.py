@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
-from powercontext.builtin.persistence.processing_intents import ArtifactProcessingIntentRepository
+from powercontext.builtin.artifacts.memory.canonical import canonical_json
+from powercontext.builtin.persistence.processing_intents import ArtifactProcessingIntentRepository, ProcessingReport
 from powercontext.builtin.persistence.sqlite import SQLiteConfig, SQLiteProfile
 from powercontext.builtin.persistence.tables import SHARED_TABLES
 from powercontext.builtin.runtime.artifact_processing import ArtifactProcessingBinding, ArtifactProcessingSupervisor
@@ -32,6 +34,8 @@ from powercontext.builtin.runtime.processing_contracts import (
     ArtifactProcessingWorkerCompletion,
     ArtifactProcessingWorkerOutcome,
 )
+from powercontext.builtin.runtime.processing_observation import schedule_observation
+from powercontext.builtin.statistics.models import ProcessingObservation
 
 
 @pytest.mark.parametrize("outcome", ["success", "noop", "hold", "failure", "blocked", "cancelled"])
@@ -216,7 +220,7 @@ def test_retry_reason_describes_current_event_after_failure(tmp_path, conflict):
                 bindings=[ArtifactProcessingBinding("binding", "memory", Launcher())],
                 lease_mode="single-process",
                 retry_base_seconds=0.001,
-                retry_jitter=lambda: 1,
+                retry_jitter=lambda *_: 1,
             )
             try:
                 await supervisor.start()
@@ -311,7 +315,9 @@ def test_local_pending_history_resets_after_lease_loss_and_reacquisition(tmp_pat
 
             async with profile.database.transaction() as connection:
                 await ArtifactProcessingIntentRepository().request(connection, "pending-scope", "binding")
-            binding = ArtifactProcessingBinding("binding", "memory", Launcher())
+            # A node that loses the term does not cancel its Workers. The one started under the first term
+            # never commits here, so it keeps its slot; the second slot serves the term that follows.
+            binding = ArtifactProcessingBinding("binding", "memory", Launcher(), max_workers=2)
             supervisor = ArtifactProcessingSupervisor(
                 database=profile.database,
                 bindings=[binding],
@@ -359,3 +365,113 @@ def test_local_pending_history_resets_after_lease_loss_and_reacquisition(tmp_pat
                 await supervisor.close()
 
     asyncio.run(scenario())
+
+
+_NOW = datetime(2026, 1, 1, 12, tzinfo=UTC).replace(tzinfo=None)
+
+
+def _row(**columns):
+    return {
+        "binding_name": "binding",
+        "scope_id": "scope",
+        "pending_sequence": 1,
+        "requested_generation": 0,
+        "handled_generation": 0,
+        "dirty_generation": 0,
+        "clean_generation": 0,
+        "claim_token": None,
+        "claim_expires_at": None,
+        "last_report": None,
+        "report_generation": 0,
+        **columns,
+    }
+
+
+def _report(category, seconds_ago, **fields):
+    report = ProcessingReport(
+        category=category,
+        failures=2,
+        failed_at=_NOW - timedelta(seconds=seconds_ago),
+        request_generation=1,
+        error_code="worker_timeout" if category == "failure" else "window_attempt_limit",
+        stage="worker" if category == "failure" else "topic_memory",
+        worker_id="failed-worker",
+        **fields,
+    )
+    return canonical_json(report.model_dump(mode="json"))
+
+
+_PENDING = {"requested_generation": 1, "dirty_generation": 1}
+_HELD = {"claim_token": "worker", "claim_expires_at": _NOW + timedelta(seconds=1)}
+_EXPIRED = {"claim_token": "worker", "claim_expires_at": _NOW - timedelta(seconds=1)}
+
+
+@pytest.mark.parametrize(
+    ("columns", "state", "reason"),
+    [
+        # The first matching row state decides; an expired claim counts as no claim.
+        ({**_PENDING, **_HELD, "last_report": _report("failure", 0)}, "running", "executing"),
+        ({**_PENDING, **_EXPIRED, "last_report": _report("failure", 0)}, "retry_wait", "retry_backoff"),
+        ({**_PENDING, "last_report": _report("failure", 86400)}, "queued", "waiting_dispatch"),
+        ({**_PENDING, "last_report": _report("blocked", 0)}, "blocked", "policy_block"),
+        ({**_PENDING, **_EXPIRED}, "queued", "waiting_dispatch"),
+        (_PENDING, "queued", "waiting_dispatch"),
+        ({"dirty_generation": 1}, "dirty", "idle"),
+        (
+            {"requested_generation": 1, "handled_generation": 1, "dirty_generation": 1, "clean_generation": 1},
+            "idle",
+            "idle",
+        ),
+        ({}, "idle", "idle"),
+    ],
+)
+def test_scheduling_state_of_a_scope_is_decided_by_its_intent_row(columns, state, reason):
+    observation = schedule_observation(_row(**columns), "memory", _NOW, _NOW.replace(tzinfo=UTC))
+
+    assert (observation.state, observation.reason) == (state, reason)
+    assert observation.scheduler_observed
+    assert observation.worker_id == ("worker" if state == "running" else None)
+    # Only the node that runs the Worker knows for how long, and only the scanning node when it first saw the request.
+    assert observation.running_seconds is None and observation.pending_since is None
+    assert (observation.next_check_seconds is not None) == (state in {"retry_wait", "blocked"})
+
+
+def test_scheduling_state_carries_the_stored_failure_or_block_and_local_timing():
+    failed = schedule_observation(
+        _row(**_PENDING, last_report=_report("failure", 10, trace_id="0" * 31 + "1")),
+        None,
+        _NOW,
+        _NOW.replace(tzinfo=UTC),
+    )
+    assert (failed.retry_failures, failed.last_error_code, failed.last_error_stage) == (2, "worker_timeout", "worker")
+    assert failed.last_error_at == (_NOW - timedelta(seconds=10)).replace(tzinfo=UTC)
+    assert (failed.last_error_worker_id, failed.last_error_trace_id) == ("failed-worker", "0" * 31 + "1")
+    assert failed.block_code is None and failed.next_check_seconds is not None
+    assert 0 < failed.next_check_seconds <= 30 * 2 * 1.2
+
+    blocked = schedule_observation(
+        _row(**_PENDING, last_report=_report("blocked", 10)), None, _NOW, _NOW.replace(tzinfo=UTC)
+    )
+    assert (blocked.block_code, blocked.retry_failures, blocked.last_error_code) == ("window_attempt_limit", 2, None)
+    assert blocked.next_check_seconds == 290
+
+    first_seen = _NOW.replace(tzinfo=UTC) - timedelta(minutes=5)
+    samples = [
+        ProcessingObservation(
+            binding="binding",
+            state="running",
+            observed_at=_NOW.replace(tzinfo=UTC),
+            worker_id=worker,
+            running_seconds=seconds,
+            attempt_generation=1,
+            pending_since=first_seen,
+        )
+        for worker, seconds in (("worker", 7.0), ("another-worker", 99.0))
+    ]
+    own = schedule_observation(_row(**_PENDING, **_HELD), None, _NOW, _NOW.replace(tzinfo=UTC), samples)
+    assert (own.running_seconds, own.attempt_generation, own.pending_since) == (7.0, 1, first_seen)
+    # A local Worker whose claim was replaced does not describe the attempt that holds the row now.
+    other = schedule_observation(
+        _row(**_PENDING, **{**_HELD, "claim_token": "successor"}), None, _NOW, _NOW.replace(tzinfo=UTC), samples[:1]
+    )
+    assert (other.state, other.worker_id, other.running_seconds) == ("running", "successor", None)
