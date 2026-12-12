@@ -333,7 +333,7 @@ CREATE TABLE pc_artifact_processing_queue (
 表结构不变。`holder_id` 列是 36 位字符串，开始一次尝试时写入本次调用的登记标识（`worker_id`）；
 `supervisor_group` 和 `supervisor_generation` 写入空值。
 
-"尝试是否仍在进行"的判断改为：额度行的 `holder_id` 等于 intent 行的 `claim_token`，且登记未到期。
+"尝试是否仍在进行"的判断改为：额度行的 `holder_id` 等于 intent 行的 `claim_token`，不比较登记是否到期（8.2）。
 
 ## 5. 队列
 
@@ -526,25 +526,34 @@ category = blocked:
 ```text
 free = max_workers - 本地运行数
 if free <= 0: return
+deadline = 现在 + 2 秒
 for item in queue.pop(binding, free):
+    if 现在 >= deadline: break                # 其余消息丢弃，由下一次扫描重新放入
     登记(item)  →  成功则做阻塞检查(7.3)  →  未被阻塞则启动 Worker 进程
 ```
+
+一轮消费中的登记和阻塞检查共用 2 秒的时间额度，沿用 RFC 1515 第 7 节的规定：检查变慢的一批 Scope 要让出
+控制循环，使其他制品继续运行。额度只决定是否开始处理下一条消息，不缩短已经开始的检查；每次检查仍有自己
+完整的 2 秒超时。额度用完时已取出而未处理的消息直接丢弃，它们的 Scope 仍是待处理，下一次扫描重新放入。
 
 ### 7.1 登记事务
 
 ```text
 BEGIN
+  if invocation_scope_filter 拒绝该 Scope:                               丢弃
   row = SELECT ... FROM intents WHERE (binding, scope) FOR UPDATE
   now = 数据库时间
   if row 不存在 或 row.requested_generation <= row.handled_generation:   丢弃
   if row.claim_token 且 row.claim_expires_at > now:                      丢弃
   if row.report_generation != item.report_generation:                    丢弃
-  if invocation_scope_filter 拒绝该 Scope:                               丢弃
   worker_id = 新 UUID
   UPDATE intents SET claim_token = worker_id,
                      claim_expires_at = now + worker_timeout + 60 秒
 COMMIT
 ```
+
+调用准入过滤读取领域行，放在锁定 intent 行之前，与内容写入"先领域行、后 intent 行"的加锁顺序一致。各项
+判断都在同一个事务中，先后只影响加锁顺序，不影响结果。
 
 `last_report` 和 `report_generation` 在登记时不变，使失败次数跨尝试累计。排队等待时间为 `now - item.put_at`。
 
@@ -578,7 +587,8 @@ COMMIT
 |---|---|---|---|---|
 | 阻塞检查通过 | 派发 | 启动 Worker 进程 | 不动 | 进入下表 |
 | 阻塞检查报告阻塞 | 内存记录，5 分钟后重查 | 同一事务写报告并清空登记，不启动 Worker 进程 | 写入 `blocked`，带阻塞的 `error_code`、`stage` 和 `request_generation` | 5 分钟后重新放入并重做检查，或有更新的请求时提前 |
-| 阻塞检查出错或超时 | 内存中计一次失败并退避 | 按失败写报告并清空登记 | 写入 `failure` | 按退避重试 |
+| 阻塞检查出错或超时，登记时行上没有 `blocked` 报告 | 内存中计一次失败并退避 | 按失败写报告并清空登记 | 写入 `failure` | 按退避重试 |
+| 阻塞检查出错或超时，登记时行上已是 `blocked` 报告 | 保留阻塞、间隔和原有失败历史，记下已尝试的请求代次 | 重写同一份 `blocked` 报告并清空登记：只更新 `failed_at` 和 `request_generation`，`failures`、`error_code`、`stage` 不变 | 写入 `blocked` | 5 分钟后重新放入并重做检查，或有更新的请求时提前 |
 | 检查事务中发现登记已不属于自己 | 对应"失去任期" | 事务回滚，释放本地额度 | 不动；登记也不动 | 由接手的一方处理 |
 
 **Worker 进程运行结束**
@@ -614,6 +624,14 @@ COMMIT
 | `blocked` 报告未到重查时间，且没有更新的请求 | 内存阻塞记录未到重查时间，跳过 | 跳过 | 不动 | 到重查时间后放入，由 worker 节点重做阻塞检查 |
 
 由此得到三条不变式：
+
+已被阻塞的 Scope 复查出错时不按失败处理（RFC 1515 第 7 节）：检查没能执行，没有带来关于这个 Scope 的新
+信息，按失败处理会让它进入不断变长的退避，而阻塞的复查间隔本应固定。`artifact_processing.block_recheck_failed`
+日志在每个节点上对同一 Scope 的同一种错误只输出一次，直到该 Scope 的检查成功；去重记录在节点内存中，有上限，
+不保证跨节点只输出一次。
+
+读取 `last_report` 时遇到本版本无法解析的内容（例如更新的版本写入的结构）按没有报告处理：该 Scope 不经退避
+即可放入，一行无法解析的报告不会使整个扫描失败。
 
 1. 写入 `last_report` 的只有两类：真实失败写 `failure`，启动前的阻塞检查或运行中发现阻塞写 `blocked`。
    写入者都持有登记。
@@ -691,6 +709,9 @@ COMMIT
 
 `guard` 原本就锁定 intent 行，校验不增加锁，并少锁一个 Lease 行。
 
+`guard` 发现登记已不属于自己时，先看 `handled_generation` 是否已达到本次调用的代次：已达到说明这是一次
+已完成调用的重放（确认事务已经清空了登记），按"已处理"返回，不报告登记丢失。
+
 `acknowledge` 增加 `claim_token` 参数：传入时校验并清空登记。
 
 ### 8.2 Topic Memory
@@ -707,6 +728,10 @@ COMMIT
 
 内容写入和管理员重试都是先锁 Source head 再锁 intent 行。登记校验要锁 intent 行，放在事务开头会变成先
 intent 后 Source head。intent 行锁持有到提交，校验通过后登记不会在提交前改变，因此事务末尾不需要再校验。
+
+Topic Memory 的一次调用可能先结束一个更早的处理目标，再处理自己的目标。结束更早的目标时确认的代次低于
+本次调用的代次，此时 `acknowledge` 不传登记标识，只在同一事务中单独校验登记，登记保留；只有确认的代次达到
+本次调用的代次时才传入登记标识，在同一条语句中清空登记。重放已处理的调用与 8.1 相同，按"已处理"返回。
 
 额度仓储的构造参数从 `fence` 改为登记标识，写入见 4.5。`processing_status.py` 的 `_topic_block` 和
 `topic_memory_recovery.py` 的 `observe_topic_memory_block` 中与 Lease 行比较的逻辑改为与 intent 行的登记比较：
@@ -831,6 +856,7 @@ UPDATE pc_artifact_processing_intents SET claim_token = NULL, claim_expires_at =
 | `is_requested = 1`，其他 | `queued` | `waiting_dispatch` | |
 | `is_requested = 0`，`is_dirty = 1` | `dirty` | `idle` | |
 | `is_requested = 0`，`is_dirty = 0` | `idle` | `idle` | |
+| 该 Scope 和制品没有 intent 行 | `idle` | `idle` | 仅状态接口；`POST /v1/stats` 不为它返回条目 |
 
 原因由状态唯一决定。
 
@@ -1097,6 +1123,18 @@ HTTP 契约：`openapi/powercontext.yaml` 不修改。处理状态响应的字�
 4. **数据库表队列。** 加表和实现类，开放配置。多节点执行从这一步开始可用。
 5. **状态接口和指标。** 改为读行；新增指标；文档。
 6. **Redis 队列。**
+
+提交为四个 PR，每个 PR 合并后都可以发布：
+
+| PR | 包含的步骤 | 合并后的行为 |
+|---|---|---|
+| 一 | 第 1 步 | 行为不变，发现查询走标记列索引 |
+| 二 | 第 2、3 步，以及第 5 步中单个 Scope 的状态改为读行 | 单节点执行，登记、失败报告、生产与消费循环、内存队列全部生效 |
+| 三 | 第 4 步，第 11 节的配置，第 5 步中的队列指标和调优文档 | 多节点执行可用 |
+| 四 | 第 6 步 | 增加 Redis 队列 |
+
+第二个 PR 不增加配置项：只有内存队列时，队列类型没有可选值，扫描间隔、取出间隔和队列长度上限使用默认值。
+这些配置随数据库表队列一起开放。
 
 ## 17. 爆炸范围
 
