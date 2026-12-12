@@ -512,7 +512,7 @@ category = failure:
     delay = min(1800, 30 * 2 ** min(failures - 1, 20)) * jitter(scope_id, failures)
     到期时间 = failed_at + delay
 category = blocked:
-    视为被阻塞，重查时间 = failed_at + 300 秒
+    视为被阻塞，重查时间 = blocked_at + 300 秒
     row.requested_generation > report.request_generation 时立即重查
 ```
 
@@ -630,8 +630,8 @@ COMMIT
 日志在每个节点上对同一 Scope 的同一种错误只输出一次，直到该 Scope 的检查成功；去重记录在节点内存中，有上限，
 不保证跨节点只输出一次。
 
-读取 `last_report` 时遇到本版本无法解析的内容（例如更新的版本写入的结构）按没有报告处理：该 Scope 不经退避
-即可放入，一行无法解析的报告不会使整个扫描失败。
+读取 `last_report` 时遇到本版本不认识的 `category` 或 `version`（例如更新的版本写入的结构）按没有报告处理：
+该 Scope 不经退避即可放入，一行读不懂的报告不会使整个扫描失败。
 
 1. 写入 `last_report` 的只有两类：真实失败写 `failure`，启动前的阻塞检查或运行中发现阻塞写 `blocked`。
    写入者都持有登记。
@@ -644,17 +644,36 @@ COMMIT
 每次扫描都会重新放入，处理器每个扫描间隔空转一次。按失败处理使它进入退避并留下错误码。此时登记没有被处理器清空，
 所以由 worker 节点清空。
 
-`last_report` 的结构：
+`last_report` 是一个 JSON 对象，不同类别的报告有各自的结构。所有报告都带 `category`（类别，决定其余字段）和
+`version`（该类别结构的版本，从 1 开始）。
+
+`failure`：
 
 | 字段 | 含义 |
 |---|---|
-| `version` | 结构版本 |
-| `category` | `failure` 或 `blocked` |
-| `failures` | 连续真实失败次数 |
-| `failed_at` | 数据库时间 |
+| `failures` | 连续真实失败次数，含本次 |
+| `failed_at` | 失败时的数据库时间 |
 | `request_generation` | 写报告的那次调用所确认的请求代次 |
 | `error_code`, `stage` | 现有的稳定错误词表 |
 | `worker_id`, `trace_id` | 写报告的那次调用的标识 |
+
+`blocked`：
+
+| 字段 | 含义 |
+|---|---|
+| `blocked_at` | 最近一次确认阻塞时的数据库时间 |
+| `request_generation` | 写报告的那次调用所确认的请求代次 |
+| `block_code`, `stage` | 现有的稳定阻塞词表 |
+| `failures` | 阻塞之前的连续真实失败次数；阻塞之后的失败从它继续计数 |
+
+结构的演进规则（不需要迁移已有的行）：
+
+- 新的一类报告使用新的 `category`，自带一套字段。
+- 增加读取方可以忽略的字段时不改 `version`，读取方忽略不认识的字段。
+- 改变已有字段的含义，或增加读取方必须理解的字段时，该类别的 `version` 加一。
+- 读取方不认识 `category` 或 `version` 时按没有报告处理。
+
+实现上两个类别是两个模型（`FailureReport`、`BlockedReport`），按 `category` 区分解析。
 
 写入事务：
 
@@ -1089,8 +1108,10 @@ Scope 完成时 `is_requested` 由 1 变 0，索引中旧的 `(binding, 1, seq)`
 | `server/operational_metrics.py` | 新增和调整的指标 |
 | 两种语言的配置、可观测性、部署文档 | 新配置、指标含义、调优指导、`max_workers` 含义变化 |
 
-HTTP 契约：`openapi/powercontext.yaml` 不修改。处理状态响应的字段和枚举不变；行为上 `waiting_capacity` 不再
-出现，调度观察的状态可以取 `dirty`。
+HTTP 契约：处理状态响应的字段和枚举不变；行为上 `waiting_capacity` 不再出现，调度观察的状态可以取 `dirty`，
+`evidence` 中 `executor` 一项的来源为 `processing_schedule`、持久性为 `durable`。`openapi/powercontext.yaml`
+中把调度状态描述为"本地调度采样"的说明文字改为"读取自处理 intent"，并重新生成 Python 与 Desktop 代码、
+补一条 Desktop 契约资格记录。
 
 ## 15. 测试
 
@@ -1130,11 +1151,11 @@ HTTP 契约：`openapi/powercontext.yaml` 不修改。处理状态响应的字�
 |---|---|---|
 | 一 | 第 1 步 | 行为不变，发现查询走标记列索引 |
 | 二 | 第 2、3 步，以及第 5 步中单个 Scope 的状态改为读行 | 单节点执行，登记、失败报告、生产与消费循环、内存队列全部生效 |
-| 三 | 第 4 步，第 11 节的配置，第 5 步中的队列指标和调优文档 | 多节点执行可用 |
+| 三 | 第 4 步，队列类型配置，第 5 步中的队列指标和调优文档 | 多节点执行可用 |
 | 四 | 第 6 步 | 增加 Redis 队列 |
 
-第二个 PR 不增加配置项：只有内存队列时，队列类型没有可选值，扫描间隔、取出间隔和队列长度上限使用默认值。
-这些配置随数据库表队列一起开放。
+第二个 PR 开放扫描间隔、取出间隔和队列长度上限三项配置。队列类型（`runtime.artifact_processing_queue`）在
+只有内存队列时没有可选值，随数据库表队列一起开放。
 
 ## 17. 爆炸范围
 
