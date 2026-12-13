@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import sqlite3
+from typing import Any
 
 import pytest
 from click import unstyle
@@ -26,6 +27,7 @@ from typer.testing import CliRunner
 from powercontext.builtin.persistence.bootstrap import MissingDatabaseError
 from powercontext.builtin.persistence.seekdb import LegacySeekDBDatabaseError
 from powercontext.builtin.persistence.sqlite import SQLiteConfig, SQLiteProfile
+from powercontext.builtin.persistence.supervision import ArtifactProcessingLeaseRepository
 from powercontext.builtin.persistence.tables import BUILTIN_TABLES
 from powercontext.cli.app import create_cli
 from powercontext.server import cli as server_cli
@@ -208,3 +210,99 @@ def test_processing_maintenance_plan_leaves_the_stored_journal_mode_unchanged(tm
 async def _create_plain_database(config: SQLiteConfig) -> None:
     async with SQLiteProfile.open(config, tables=BUILTIN_TABLES):
         pass
+
+
+def _released_sdk_database(tmp_path, monkeypatch) -> tuple[SQLiteConfig, CliRunner, list[str]]:
+    """An unmanaged database as the 1.6.2 SDK leaves it: migrated, a Lease at generation 2, no intent markers."""
+
+    path = tmp_path / "released-sdk.db"
+    config = SQLiteConfig(url=f"sqlite+aiosqlite:///{path}")
+
+    async def setup():
+        async with (
+            SQLiteProfile.open(config, tables=BUILTIN_TABLES) as profile,
+            profile.database.transaction() as connection,
+        ):
+            await ArtifactProcessingLeaseRepository().start_single_process_term(connection, "holder")
+
+    asyncio.run(setup())
+    _isolate_server_environment(monkeypatch, config)
+    runner, command = CliRunner(), ["server", "processing-migrate"]
+    migrated = runner.invoke(create_cli([app]), [*command, "--action", "apply", "--maintenance-confirmed"])
+    assert migrated.exit_code == 0, migrated.output
+    with sqlite3.connect(path) as connection:
+        for marker in ("requested", "dirty"):
+            connection.execute(f"DROP INDEX ix_pc_processing_intent_{marker}")
+            connection.execute(f"ALTER TABLE pc_artifact_processing_intents DROP COLUMN is_{marker}")
+    return config, runner, command
+
+
+def _processing_state(config: SQLiteConfig) -> dict[str, Any]:
+    with sqlite3.connect(config.url.removeprefix("sqlite+aiosqlite:///")) as connection:
+        return {
+            "leases": connection.execute(
+                "SELECT supervisor_group, holder_id, supervisor_generation FROM pc_artifact_processing_leases"
+            ).fetchall(),
+            "marker": connection.execute(
+                "SELECT phase, migration_id, config_manifest FROM pc_artifact_processing_schema"
+            ).fetchall(),
+            "dump": tuple(connection.iterdump()),
+        }
+
+
+_MISSING_MARKERS = [
+    "missing pc_artifact_processing_intents.is_requested",
+    "missing pc_artifact_processing_intents.is_dirty",
+]
+
+
+@pytest.mark.parametrize("mode_switch", [False, True])
+def test_processing_maintenance_refuses_a_schema_it_cannot_upgrade_before_changing_anything(
+    tmp_path, monkeypatch, mode_switch
+):
+    config, runner, command = _released_sdk_database(tmp_path, monkeypatch)
+    cli = create_cli([app])
+    identity = ["--migration-id", "mode-switch"] if mode_switch else []
+    if mode_switch:
+        # A different mode on a migrated database is the step that invalidates every Lease.
+        monkeypatch.setenv("POWERCONTEXT_SERVER_RUNTIME_ARTIFACT_PROCESSING_SUPERVISOR_MODE", "dedicated")
+    before = _processing_state(config)
+    assert [lease[2] for lease in before["leases"]] == [2] and before["marker"][0][0] == "complete"
+
+    plan = runner.invoke(cli, [*command, "--action", "plan", *identity])
+    assert plan.exit_code == 1, plan.output
+    planned = json.loads(plan.output)
+    assert planned["unsupported_schema"] == _MISSING_MARKERS and planned["required"] is mode_switch
+    for _ in range(2):
+        refused = runner.invoke(cli, [*command, "--action", "apply", "--maintenance-confirmed", *identity])
+        assert refused.exit_code == 1, refused.output
+        assert "is_requested" in refused.output and "Nothing was changed" in refused.output
+        assert _processing_state(config) == before
+    verified = runner.invoke(cli, [*command, "--action", "verify"])
+    assert verified.exit_code == 1 and json.loads(verified.output)["issues"]
+    assert _processing_state(config) == before
+
+
+def test_processing_maintenance_switches_mode_once_the_schema_is_supported(tmp_path, monkeypatch):
+    config, runner, command = _released_sdk_database(tmp_path, monkeypatch)
+    cli = create_cli([app])
+    monkeypatch.setenv("POWERCONTEXT_SERVER_RUNTIME_ARTIFACT_PROCESSING_SUPERVISOR_MODE", "dedicated")
+    identity = ["--migration-id", "mode-switch"]
+    refused = runner.invoke(cli, [*command, "--action", "apply", "--maintenance-confirmed", *identity])
+    assert refused.exit_code == 1, refused.output
+    with sqlite3.connect(config.url.removeprefix("sqlite+aiosqlite:///")) as connection:
+        for marker in ("is_requested", "is_dirty"):
+            connection.execute(
+                f"ALTER TABLE pc_artifact_processing_intents ADD COLUMN {marker} BOOLEAN DEFAULT '0' NOT NULL"
+            )
+
+    plan = runner.invoke(cli, [*command, "--action", "plan", *identity])
+    assert plan.exit_code == 0, plan.output
+    assert json.loads(plan.output)["unsupported_schema"] == [] and json.loads(plan.output)["required"] is True
+    applied = runner.invoke(cli, [*command, "--action", "apply", "--maintenance-confirmed", *identity])
+    assert applied.exit_code == 0, applied.output
+    assert json.loads(applied.output)["ready"] is True
+    state = _processing_state(config)
+    # The refused attempt left the Lease alone, so the switch invalidates it exactly once.
+    assert [(group, generation) for group, _holder, generation in state["leases"]] == [("global", 3)]
+    assert state["marker"][0][:2] == ("complete", "mode-switch")

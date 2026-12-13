@@ -26,6 +26,11 @@ Inspect the plan with the deployment configuration that will run after migration
 powercontext server processing-migrate --action plan --env-file .env
 ```
 
+The plan lists in `unsupported_schema` every difference in an existing processing table that this migration does
+not repair, such as a column added by a later release, and then exits with a non-zero status. `apply` refuses such a
+database before it changes anything: no Lease is invalidated and the migration phase stays where it was. Upgrade the
+storage as described in [Database migrations](database-migrations.md) first, then plan again.
+
 Back up the database. Stop every old background candidate and its Workers,
 disable their automatic restart, and pause input writes and explicit triggers.
 The command cannot establish those external conditions for you. Then run:

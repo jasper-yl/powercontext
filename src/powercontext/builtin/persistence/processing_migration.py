@@ -113,6 +113,8 @@ class ProcessingMigrationPlan(BaseModel):
     legacy_pending_count: int
     legacy_wave_count: int
     conservative_automatic_bindings: tuple[str, ...]
+    # Differences in existing tables that this migration does not repair. Apply refuses while any remain.
+    unsupported_schema: tuple[str, ...] = ()
 
 
 class ProcessingMigrationProgress(BaseModel):
@@ -148,6 +150,7 @@ async def plan_processing_migration(
         legacy_pending_count=await _count_if_present(connection, PENDING),
         legacy_wave_count=await _count_if_present(connection, WAVES),
         conservative_automatic_bindings=_automatic_bindings(manifest),
+        unsupported_schema=tuple(await _schema_issues(connection, repairable=False)),
     )
 
 
@@ -253,6 +256,16 @@ async def apply_processing_migration(  # noqa: C901 - explicit durable maintenan
     if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
         raise ProcessingSchemaNotReadyError(reason="Migration batch size must be a positive integer")
     manifest = _manifest(config_manifest)
+    # This migration creates its missing tables and adds the scan state columns. Any other difference
+    # in a table that already exists would only surface at verification, after Leases were invalidated
+    # and the phase advanced, so it is refused before the first write of every step.
+    unsupported = await _schema_issues(connection, repairable=False)
+    if unsupported:
+        raise ProcessingSchemaNotReadyError(
+            reason="The processing schema of this database is not supported by this release and this migration "
+            "does not upgrade it: " + "; ".join(unsupported) + ". Nothing was changed. "
+            "See docs/operate/database-migrations.md for the supported upgrade of existing storage."
+        )
     marker = await _marker(connection)
     if marker is None:
         await connection.run_sync(lambda sync: SCHEMA.create(sync, checkfirst=True))
@@ -603,15 +616,23 @@ async def _columns(connection: AsyncConnection, table_name: str) -> dict[str, di
     return {str(column["name"]): dict(column) for column in columns}
 
 
-async def _schema_issues(connection: AsyncConnection) -> list[str]:  # noqa: C901 - DDL postconditions
-    """Validate existing DDL, not merely the presence of an earlier ADD COLUMN."""
+async def _schema_issues(connection: AsyncConnection, *, repairable: bool = True) -> list[str]:  # noqa: C901 - DDL postconditions
+    """Validate existing DDL, not merely the presence of an earlier ADD COLUMN.
+
+    With ``repairable=False``, leave out what the migration brings itself: a
+    table that does not exist yet and a missing scan state column.
+    """
 
     problems: list[str] = []
     for table in (*_NEW_TABLES, STATES):
         columns = await _columns(connection, table.name)
+        if not columns and not repairable:
+            continue
         for expected in table.columns:
             actual = columns.get(expected.name)
             if actual is None:
+                if not repairable and table is STATES and expected.name in _STATE_COLUMNS:
+                    continue
                 problems.append(f"missing {table.name}.{expected.name}")
                 continue
             mysql_boolean = (
@@ -632,7 +653,7 @@ async def _schema_issues(connection: AsyncConnection) -> list[str]:  # noqa: C90
             primary = await connection.run_sync(lambda sync, owned=table: inspect(sync).get_pk_constraint(owned.name))
             if tuple(primary.get("constrained_columns") or ()) != tuple(column.name for column in table.primary_key):
                 problems.append(f"incompatible primary key for {table.name}")
-    if not problems:
+    if not problems and (repairable or await _has_table(connection, INTENTS.name)):
         unique = await connection.run_sync(lambda sync: inspect(sync).get_unique_constraints(INTENTS.name))
         if not any(tuple(item.get("column_names") or ()) == ("pending_sequence",) for item in unique):
             problems.append("intent pending sequence is not unique")

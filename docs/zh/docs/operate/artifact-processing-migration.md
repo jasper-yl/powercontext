@@ -21,6 +21,8 @@ description: "在启动 Supervisor 前迁移已有的 Artifact 后台处理状�
    powercontext server processing-migrate --action plan --env-file .env
    ```
 
+   计划在 `unsupported_schema` 中列出已有处理表里本迁移不会修复的差异（例如后续版本新增的列），此时命令以非零状态退出。`apply` 在改动任何内容之前拒绝这样的数据库：不会使任何 Lease 失效，迁移阶段保持原状。请先按[数据库迁移](database-migrations.md)升级存储，再重新计划。
+
 2. **停机与备份**：在执行写入前，手动完成以下准备工作：
    - 备份数据库；
    - 停止全部旧后台候选进程及 Worker，并停用自动重启；
